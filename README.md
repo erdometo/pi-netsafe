@@ -1,4 +1,4 @@
-# 🛡️ Pi-NetSafe — Zero-Bottleneck Home & Mobile Network Appliance
+# 🛡️ Pi-NetSafe — Bypass ISP DPI & TCP Reset Attacks for Your Entire Home & Mobile Devices on One Raspberry Pi
 
 ![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)
 ![Hardware: Any Raspberry Pi (ARMv6+)](https://img.shields.io/badge/Hardware-Any%20Raspberry%20Pi%20(ARMv6%2B)-c51a4a.svg)
@@ -6,11 +6,13 @@
 ![Python: 3.9+ Zero-Deps](https://img.shields.io/badge/Python-3.9%2B%20(stdlib%20only)-38bdf8.svg)
 ![MCP: JSON-RPC 2.0](https://img.shields.io/badge/MCP-JSON--RPC%202.0-818cf8.svg)
 
-Turn **any Raspberry Pi** (even a **$10, 5-watt Pi Zero** with `475 MB` RAM) into a full-featured home & mobile network appliance — **without replacing your stock ISP router** and **without bottlenecking your Gigabit internet**.
+**Defeat ISP Deep Packet Inspection (DPI) tracking, website blocking, and TCP reset attacks across every device you own — with a single Raspberry Pi, at speeds faster than what your ISP offers out of the box.**
 
-> **What makes Pi-NetSafe unique?**
-> Most home DPI-bypass setups either force you to install software on every device, replace your ISP router with OpenWrt, or route 100% of your home traffic through a slow Pi.
-> **Pi-NetSafe** keeps your stock ISP router untouched and routes **99% of normal traffic 1-hop direct at full Gigabit speed**, while **dynamically detecting and transparently handing over only DPI-blocked domains** to the Pi's Zapret (`nfqws`) engine — paired with Zero-Wait IPv6 DNSSEC (`0–2 ms` cached), Tailscale P2P/Exit Node, WireGuard, Cloudflare Zero Trust, and **Sentinel v2.2** (a `<20 MB` RAM AI chatbot, MCP Server, MQTT home automation engine, WoL manager & DDNS controller).
+Browse the web **safely, privately, and without DPI intervention** using a fast, encrypted recursive DNSSEC server (`0–2 ms` cached) shared across **every device on your home LAN** and **every remote device connected via Tailscale**. By leveraging **native IPv6**, remote Tailscale connections punch straight through IPv4 CGNAT for **sub-10 ms in-country latency** and direct **peer-to-peer networking anywhere in the world** — safe, secure, and private.
+
+> **Why Pi-NetSafe is different:**
+> Most DPI-bypass setups force you to install apps on every device, replace your ISP router with OpenWrt, or bottleneck your Gigabit line through a slow VPN or Pi gateway.
+> **Pi-NetSafe** turns any Raspberry Pi (even a **$10, 5-watt Pi Zero** with `475 MB` RAM) into a zero-bottleneck sidecar: your stock ISP router stays untouched, **99% of normal traffic stays 1-hop direct at full Gigabit speed**, and **only DPI-blocked domains are dynamically detected and handed over** to Zapret (`nfqws`) — all managed by **Sentinel v2.2** (`<20 MB` RAM AI chatbot, MCP Server, MQTT home automation engine, WoL manager & Cloudflare IPv6 DDNS).
 
 ---
 
