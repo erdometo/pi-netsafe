@@ -23,6 +23,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 DB_PATH = "/opt/pi-agent/pi_agent.db"
 MQTT_CREDS_PATH = "/opt/pi-agent/.mqtt_creds"
+NETSAFE_CONF = "/etc/pi-netsafe.conf"
+EXEMPT_LIST_PATH = "/etc/pi-netsafe-exempt.list"
 PIHOLE_TOML = "/etc/pihole/pihole.toml"
 PIHOLE_LEASES = "/etc/pihole/dhcp.leases"
 PIHOLE_FTL_DB = "/etc/pihole/pihole-FTL.db"
@@ -30,17 +32,30 @@ AUTODPI_BLOCKED = "/opt/auto-dpi/blocked_domains.json"
 AUTODPI_CONFIG = "/opt/auto-dpi/config.json"
 DNS_FW_SCRIPT = "/usr/local/sbin/pihole-dns-fw.sh"
 
-PORT = 8080
-MQTT_HOST = "127.0.0.1"
-MQTT_PORT = 1883
 
-# Primary RTL8153 Ethernet MAC for MY-PC + Wi-Fi fallback
-DEFAULT_LAPTOP_MAC = "00:11:22:33:44:55"
-LAPTOP_FALLBACK_MAC = "00:11:22:33:44:66"
+def _load_netsafe_conf():
+    out = {}
+    if os.path.exists(NETSAFE_CONF):
+        try:
+            for line in open(NETSAFE_CONF, "r", encoding="utf-8"):
+                line = line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                k, v = line.split("=", 1)
+                out[k.strip()] = v.strip().strip('"').strip("'")
+        except Exception:
+            pass
+    return out
 
-WOL_CAPABLE_NAMES = {
-    "my-pc", "my-pc-eth", "laptop-lenovo", "workstation-pc", "msi"
-}
+
+_CONF = _load_netsafe_conf()
+PORT = int(_CONF.get("SENTINEL_PORT", "8080"))
+MQTT_HOST = _CONF.get("MQTT_HOST", "127.0.0.1")
+MQTT_PORT = int(_CONF.get("MQTT_PORT", "1883"))
+PIHOLE_HTTP_PORT = int(_CONF.get("PIHOLE_HTTP_PORT", "8088"))
+
+DEFAULT_LAPTOP_MAC = ""
+LAPTOP_FALLBACK_MAC = ""
 
 CORE_SERVICES = [
     "pihole-FTL", "unbound", "auto-dpi", "zapret-gateway",
@@ -101,11 +116,13 @@ def init_db():
             "llm_model": "gemini-2.5-flash",
             "llm_api_key": "",
             "llm_base_url": "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
-            "ollama_url": "http://192.168.1.7:11434/v1/chat/completions",
+            "ollama_url": "http://127.0.0.1:11434/v1/chat/completions",
             "ollama_model": "qwen2.5:7b",
             "telegram_bot_token": "",
             "telegram_chat_id": "",
             "laptop_mac": DEFAULT_LAPTOP_MAC,
+            "lan_broadcast": "",
+            "cf_tunnel_url": "",
             "cf_ddns_enabled": "0",
             "cf_api_token": "",
             "cf_zone_id": "",
@@ -382,14 +399,44 @@ def evaluate_rules(topic: str, payload: str):
 # =====================================================================
 # Core Tools (Used by UI, Gemini AI, Edge Router & MCP)
 # =====================================================================
-def _send_raw_magic(mac_address: str):
+def _detect_lan_iface():
+    cfg_if = _CONF.get("LAN_IFACE", "auto")
+    if cfg_if and cfg_if != "auto":
+        return cfg_if
+    iface = sh("ip -4 route show default | awk '{print $5; exit}'", timeout=3)
+    return iface or "eth0"
+
+
+def _detect_local_ip():
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.connect(("1.1.1.1", 80))
+        ip = s.getsockname()[0]
+        s.close()
+        return ip
+    except Exception:
+        return "127.0.0.1"
+
+
+def _detect_broadcast():
+    b = get_settings().get("lan_broadcast", "").strip() or _CONF.get("LAN_BROADCAST", "")
+    if b and b != "auto":
+        return b
+    iface = _detect_lan_iface()
+    out = sh(f"ip -4 -o addr show dev {iface} | awk '{{for(i=1;i<=NF;i++) if($i==\"brd\") print $(i+1)}}' | head -n 1", timeout=3)
+    return out or "255.255.255.255"
+
+
+def _send_raw_magic(mac_address: str, broadcast_ip: str = ""):
     clean = re.sub(r"[^0-9a-fA-F]", "", mac_address)
     if len(clean) != 12:
         return None
     pkt = b"\xff" * 6 + bytes.fromhex(clean) * 16
+    bcast = broadcast_ip or _detect_broadcast()
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     s.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
-    s.sendto(pkt, ("192.168.1.255", 9))
+    if bcast and bcast != "255.255.255.255":
+        s.sendto(pkt, (bcast, 9))
     s.sendto(pkt, ("255.255.255.255", 9))
     s.close()
     return ":".join(clean[i:i + 2] for i in range(0, 12, 2)).upper()
@@ -398,7 +445,9 @@ def _send_raw_magic(mac_address: str):
 def send_wol_packet(target: str = ""):
     target = (target or "").strip()
     if not target:
-        target = get_settings().get("laptop_mac", DEFAULT_LAPTOP_MAC)
+        target = get_settings().get("laptop_mac", "").strip()
+    if not target:
+        return {"status": "error", "message": "No MAC address specified. Set Primary WoL MAC in Settings or pick a device."}
     # Resolve device name -> MAC if not already a MAC
     if len(re.sub(r"[^0-9a-fA-F]", "", target)) != 12:
         devs = tool_lan_devices().get("devices", [])
@@ -407,20 +456,12 @@ def send_wol_packet(target: str = ""):
             if low in d["name"].lower():
                 target = d["mac"]
                 break
-        if len(re.sub(r"[^0-9a-fA-F]", "", target)) != 12:
-            target = DEFAULT_LAPTOP_MAC
     try:
-        sent = []
-        primary = _send_raw_magic(target)
+        bcast = _detect_broadcast()
+        primary = _send_raw_magic(target, bcast)
         if not primary:
             return {"status": "error", "message": f"Invalid MAC or unknown device: {target}"}
-        sent.append(primary)
-        # If waking MY-PC primary NIC, also send fallback to Wi-Fi MAC
-        if primary == DEFAULT_LAPTOP_MAC:
-            fb = _send_raw_magic(LAPTOP_FALLBACK_MAC)
-            if fb:
-                sent.append(fb)
-        return {"status": "ok", "sent_to": sent, "broadcast": "192.168.1.255:9"}
+        return {"status": "ok", "sent_to": [primary], "broadcast": f"{bcast}:9"}
     except Exception as e:
         return {"status": "error", "message": str(e)}
 
@@ -459,6 +500,7 @@ def tool_lan_devices():
             arp[mac] = {"ip": m.group(1), "state": m.group(3)}
 
     all_macs = set(pinned.keys()) | set(leases.keys()) | set(arp.keys())
+    local_ip = _detect_local_ip()
     devices = []
     for mac in all_macs:
         p = pinned.get(mac)
@@ -468,7 +510,7 @@ def tool_lan_devices():
         ip = (p["ip"] if p else (l["ip"] if l else (a["ip"] if a else "")))
         state = a["state"] if a else "OFFLINE"
         online = state in ("REACHABLE", "DELAY", "STALE", "PROBE")
-        if ip == "192.168.1.9":
+        if ip and ip == local_ip:
             online = True
             state = "LOCAL"
         devices.append({
@@ -478,7 +520,7 @@ def tool_lan_devices():
             "pinned": bool(p),
             "online": online,
             "state": state,
-            "wol_capable": name.lower() in WOL_CAPABLE_NAMES
+            "wol_capable": bool(mac and ip != local_ip)
         })
 
     def ip_sort_key(d):
@@ -514,16 +556,17 @@ def _tls_probe(domain: str, bypass_zapret: bool = False, timeout: float = 3.5):
 
 def tool_auto_dpi(action="status", domain=""):
     svc = sh("systemctl is-active auto-dpi 2>/dev/null") or "unknown"
-    domains = []
+    data_map = {}
     if os.path.exists(AUTODPI_BLOCKED):
         try:
-            data = json.load(open(AUTODPI_BLOCKED, "r", encoding="utf-8"))
-            if isinstance(data, list):
-                domains = sorted(set(str(x).lower() for x in data))
-            elif isinstance(data, dict):
-                domains = sorted(set(str(k).lower() for k in data.keys()))
+            raw = json.load(open(AUTODPI_BLOCKED, "r", encoding="utf-8"))
+            if isinstance(raw, dict):
+                data_map = {str(k).lower(): v for k, v in raw.items()}
+            elif isinstance(raw, list):
+                data_map = {str(x).lower(): {"ts": int(time.time()), "ip": "", "reason": "manual"} for x in raw}
         except Exception:
             pass
+    domains = sorted(data_map.keys())
 
     domain = re.sub(r"[^a-zA-Z0-9.-]", "", (domain or "").strip().lower())
     if action == "probe" and domain:
@@ -534,28 +577,30 @@ def tool_auto_dpi(action="status", domain=""):
             "domain": domain, "verdict": verdict,
             "raw_ok": raw_ok, "raw_ms": raw_ms, "raw_err": raw_err,
             "zapret_ok": zap_ok, "zapret_ms": zap_ms, "zapret_err": zap_err,
-            "in_list": domain in domains
+            "in_list": domain in data_map
         }
     if action == "add" and domain:
-        if domain not in domains:
-            domains.append(domain)
-            domains.sort()
+        if domain not in data_map:
+            data_map[domain] = {"ts": int(time.time()), "ip": "", "reason": "manual"}
             try:
+                os.makedirs(os.path.dirname(AUTODPI_BLOCKED), exist_ok=True)
                 with open(AUTODPI_BLOCKED, "w", encoding="utf-8") as f:
-                    json.dump(domains, f, indent=2)
+                    json.dump(data_map, f, indent=2, sort_keys=True)
                 sh("systemctl restart auto-dpi", timeout=8)
+                domains = sorted(data_map.keys())
                 return {"status": "added", "domain": domain, "count": len(domains), "domains": domains}
             except Exception as e:
                 return {"status": "error", "message": str(e)}
         return {"status": "exists", "domain": domain, "count": len(domains), "domains": domains}
 
     if action == "remove" and domain:
-        if domain in domains:
-            domains = [d for d in domains if d != domain]
+        if domain in data_map:
+            del data_map[domain]
             try:
                 with open(AUTODPI_BLOCKED, "w", encoding="utf-8") as f:
-                    json.dump(domains, f, indent=2)
+                    json.dump(data_map, f, indent=2, sort_keys=True)
                 sh("systemctl restart auto-dpi", timeout=8)
+                domains = sorted(data_map.keys())
                 return {"status": "removed", "domain": domain, "count": len(domains), "domains": domains}
             except Exception as e:
                 return {"status": "error", "message": str(e)}
@@ -611,9 +656,10 @@ def tool_health_audit():
         services[svc] = sh(f"systemctl is-active {svc} 2>/dev/null") or "inactive"
     healthy_count = sum(1 for v in services.values() if v == "active")
 
-    # IPv6 & eth0 link speed
-    ipv6_addr = sh("ip -6 -o addr show dev eth0 scope global | awk '{print $4}' | head -n 1")
-    eth_speed = sh("cat /sys/class/net/eth0/speed 2>/dev/null")
+    # IPv6 & link speed (auto-detected LAN interface)
+    iface = _detect_lan_iface()
+    ipv6_addr = sh(f"ip -6 -o addr show dev {iface} scope global | awk '{{print $4}}' | head -n 1")
+    eth_speed = sh(f"cat /sys/class/net/{iface}/speed 2>/dev/null")
     usb_speed = sh("lsusb -t 2>/dev/null | grep -E 'dm9601|r8152|cdc_ether' | head -n 1")
 
     tel = tool_get_system_telemetry()
@@ -671,7 +717,7 @@ def tool_get_system_telemetry():
     load = sh("cat /proc/loadavg").split()[:3]
     cc = sh("sysctl -n net.ipv4.tcp_congestion_control")
     zapret = sh("systemctl is-active zapret-gateway 2>/dev/null || echo inactive")
-    ipv6 = sh("ip -6 -o addr show dev eth0 scope global | awk '{print $4}' | head -n 1")
+    ipv6 = sh(f"ip -6 -o addr show dev {_detect_lan_iface()} scope global | awk '{{print $4}}' | head -n 1")
     return {
         "hostname": socket.gethostname(),
         "cpu_temp": temp,
@@ -694,7 +740,7 @@ def tool_pihole_control(action="status", domain=""):
         unbound = sh("systemctl is-active unbound 2>/dev/null")
         summary = {"pihole_status": out, "unbound_dnssec_service": unbound}
         try:
-            with urllib.request.urlopen("http://127.0.0.1:8088/api/stats/summary", timeout=3) as r:
+            with urllib.request.urlopen(f"http://127.0.0.1:{PIHOLE_HTTP_PORT}/api/stats/summary", timeout=3) as r:
                 data = json.loads(r.read().decode("utf-8"))
                 q = data.get("queries", {})
                 g = data.get("gravity", {})
@@ -792,7 +838,7 @@ def tool_remote_access_status():
         pass
     return {
         "tailscale": {"service": ts_svc, "ip": ts_ip or "?", "exit_node": True, "peers": ts_peers},
-        "cloudflared": {"service": cf_svc, "connections": cf_conns, "url": "https://sentinel.example.com"}
+        "cloudflared": {"service": cf_svc, "connections": cf_conns, "url": get_settings().get("cf_tunnel_url") or "Not set"}
     }
 
 
@@ -815,32 +861,26 @@ def tool_service_restart(service: str):
 
 
 def tool_autodpi_exemptions(action="list", ip="", exempt=True):
-    exempt_ips = []
+    exempt_set = set()
+    if os.path.exists(EXEMPT_LIST_PATH):
+        for line in open(EXEMPT_LIST_PATH, "r", encoding="utf-8"):
+            v = line.strip()
+            if re.match(r"^\d+\.\d+\.\d+\.\d+$", v):
+                exempt_set.add(v)
     if os.path.exists(DNS_FW_SCRIPT):
         txt = open(DNS_FW_SCRIPT, "r", encoding="utf-8").read()
-        exempt_ips = re.findall(r"iptables -t nat -A AUTODPI_DNS -s (\d+\.\d+\.\d+\.\d+) -j RETURN", txt)
-    else:
-        txt = ""
+        for m in re.findall(r"iptables -t nat -A AUTODPI_DNS -s (\d+\.\d+\.\d+\.\d+) -j RETURN", txt):
+            exempt_set.add(m)
     if action == "set" and re.match(r"^\d+\.\d+\.\d+\.\d+$", ip or ""):
-        rule_line = f"iptables -t nat -A AUTODPI_DNS -s {ip} -j RETURN"
-        lines = txt.splitlines()
-        lines = [l for l in lines if l.strip() != rule_line]
         if exempt:
-            out_lines = []
-            inserted = False
-            for l in lines:
-                if not inserted and "-j REDIRECT --to-ports 5336" in l:
-                    out_lines.append(rule_line)
-                    inserted = True
-                out_lines.append(l)
-            if not inserted:
-                out_lines.append(rule_line)
-            lines = out_lines
-        with open(DNS_FW_SCRIPT, "w", encoding="utf-8") as f:
-            f.write("\n".join(lines) + "\n")
-        sh(f"sh {DNS_FW_SCRIPT}", timeout=8)
-        exempt_ips = re.findall(r"iptables -t nat -A AUTODPI_DNS -s (\d+\.\d+\.\d+\.\d+) -j RETURN", "\n".join(lines))
-    return {"exempt_ips": exempt_ips}
+            exempt_set.add(ip)
+        else:
+            exempt_set.discard(ip)
+        with open(EXEMPT_LIST_PATH, "w", encoding="utf-8") as f:
+            f.write("\n".join(sorted(exempt_set)) + ("\n" if exempt_set else ""))
+        if os.path.exists(DNS_FW_SCRIPT):
+            sh(f"sh {DNS_FW_SCRIPT}", timeout=8)
+    return {"exempt_ips": sorted(exempt_set)}
 
 
 def _ping_ms(cmd: str):
@@ -893,7 +933,7 @@ def sync_cloudflare_ddns(force=False):
     rec_name = cfg.get("cf_record_name", "").strip()
     if not (token and zone_id and rec_name):
         return {"status": "error", "message": "Missing Cloudflare Token, Zone ID, or Record Name"}
-    ipv6 = sh("ip -6 -o addr show dev eth0 scope global | awk '{print $4}' | cut -d/ -f1 | head -n 1")
+    ipv6 = sh(f"ip -6 -o addr show dev {_detect_lan_iface()} scope global | awk '{{print $4}}' | cut -d/ -f1 | head -n 1")
     if not ipv6 or ":" not in ipv6:
         update_settings({"cf_last_status": "No global IPv6 on eth0"})
         return {"status": "error", "message": "No global IPv6 on eth0"}
@@ -1317,7 +1357,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Pi-Zero Sentinel v2</title>
+<title>Pi-NetSafe Sentinel v2.2</title>
 <style>
 :root{
   --bg:#070b14;--bg2:#0e1525;--card:rgba(15,23,42,.82);--border:rgba(148,163,184,.15);
@@ -1387,7 +1427,7 @@ code{background:rgba(15,23,42,.9);padding:1px 5px;border-radius:5px;font-family:
 <body>
 <div class="wrap">
   <header>
-    <div class="brand"><span class="dot" id="hdr-dot"></span> Pi-Zero Sentinel <span class="pill">v2</span></div>
+    <div class="brand"><span class="dot" id="hdr-dot"></span> Pi-NetSafe Sentinel <span class="pill">v2.2</span></div>
     <div class="pills">
       <span class="pill ok" id="p-svcs">Services: ...</span>
       <span class="pill" id="p-ipv6">IPv6: ...</span>
@@ -1485,10 +1525,26 @@ code{background:rgba(15,23,42,.9);padding:1px 5px;border-radius:5px;font-family:
           <input id="m-payload" placeholder="Payload (e.g. 1)" style="max-width:120px">
           <button class="btn sm" onclick="pubMqtt()">Publish</button>
         </div>
-        <div style="font-size:.78rem;color:var(--muted);font-weight:600">Automation Rules</div>
+        <div style="font-size:.78rem;color:var(--muted);font-weight:600">Add Automation Rule</div>
+        <div class="row" style="flex-wrap:wrap">
+          <input id="r-name" placeholder="Rule Name" style="flex:1;min-width:110px">
+          <input id="r-topic" placeholder="Topic (home/pc/wake)" style="flex:1;min-width:120px">
+          <input id="r-cond" placeholder="Payload match" style="max-width:100px">
+        </div>
+        <div class="row" style="flex-wrap:wrap">
+          <select id="r-type" style="max-width:120px">
+            <option value="wol">Wake-on-LAN</option>
+            <option value="mqtt_pub">MQTT Publish</option>
+            <option value="shell">Shell Cmd</option>
+          </select>
+          <input id="r-target" placeholder="Target (MAC / topic / cmd)" style="flex:1;min-width:140px">
+          <input id="r-payload" placeholder="Action payload" style="max-width:120px">
+          <button class="btn sm" onclick="addRule()">Add</button>
+        </div>
+        <div style="font-size:.78rem;color:var(--muted);font-weight:600">Active Automation Rules</div>
         <div id="rules-list" style="font-size:.78rem;display:flex;flex-direction:column;gap:6px"></div>
         <div style="font-size:.78rem;color:var(--muted);font-weight:600">Recent MQTT Events</div>
-        <div id="mqtt-log" style="font-size:.75rem;max-height:170px;overflow-y:auto;color:var(--muted)"></div>
+        <div id="mqtt-log" style="font-size:.75rem;max-height:130px;overflow-y:auto;color:var(--muted)"></div>
       </div>
     </div>
   </div>
@@ -1496,8 +1552,8 @@ code{background:rgba(15,23,42,.9);padding:1px 5px;border-radius:5px;font-family:
 
 <!-- Settings Modal -->
 <div class="modal-bg" id="settings-modal">
-  <div class="modal">
-    <strong>AI & Sentinel Settings</strong>
+  <div class="modal" style="max-height:90vh;overflow-y:auto">
+    <strong>Pi-NetSafe Sentinel Settings</strong>
     <label style="font-size:.76rem;color:var(--muted)">LLM Provider</label>
     <select id="s-provider">
       <option value="gemini">Google Gemini (Recommended)</option>
@@ -1510,8 +1566,11 @@ code{background:rgba(15,23,42,.9);padding:1px 5px;border-radius:5px;font-family:
     <input id="s-key" type="password" placeholder="AIzaSy...">
     <label style="font-size:.76rem;color:var(--muted)">API Base URL</label>
     <input id="s-url" placeholder="https://generativelanguage.googleapis.com/v1beta/openai/chat/completions">
-    <label style="font-size:.76rem;color:var(--muted)">Primary Laptop WoL MAC</label>
-    <input id="s-mac" placeholder="00:11:22:33:44:55">
+    <hr style="border:none;border-top:1px solid var(--border);margin:4px 0">
+    <strong style="font-size:.86rem">Network & Wake-on-LAN</strong>
+    <input id="s-mac" placeholder="Primary PC WoL MAC (e.g. 00:11:22:33:44:55)">
+    <input id="s-bcast" placeholder="LAN Broadcast IP (blank = auto-detect)">
+    <input id="s-cf-url" placeholder="Cloudflare Tunnel URL (optional, e.g. https://sentinel.example.com)">
     <hr style="border:none;border-top:1px solid var(--border);margin:4px 0">
     <strong style="font-size:.86rem">Cloudflare IPv6 DDNS (AAAA)</strong>
     <label style="font-size:.76rem;color:var(--muted);display:flex;align-items:center;gap:6px"><input id="s-ddns-en" type="checkbox" style="width:auto"> Enable Auto-Update (every 5 min)</label>
@@ -1519,6 +1578,10 @@ code{background:rgba(15,23,42,.9);padding:1px 5px;border-radius:5px;font-family:
     <input id="s-cf-zone" placeholder="Cloudflare Zone ID">
     <input id="s-cf-rec" placeholder="Record Name (e.g. home.example.com)">
     <div id="s-cf-st" style="font-size:.74rem;color:var(--muted)"></div>
+    <hr style="border:none;border-top:1px solid var(--border);margin:4px 0">
+    <strong style="font-size:.86rem">Telegram Bot (Optional Remote Chat)</strong>
+    <input id="s-tg-token" type="password" placeholder="Telegram Bot Token">
+    <input id="s-tg-chat" placeholder="Allowed Telegram Chat ID">
     <div class="row" style="justify-content:flex-end;margin-top:6px">
       <button class="btn sec" onclick="closeSettings()">Cancel</button>
       <button class="btn" onclick="saveSettings()">Save</button>
@@ -1596,6 +1659,25 @@ async function pubMqtt(){
   const payload=document.getElementById('m-payload').value.trim();
   if(!topic)return;
   await fetch('/api/mqtt',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({topic,payload})});
+  refreshAll();
+}
+async function addRule(){
+  const body={
+    action:'add',
+    name:document.getElementById('r-name').value.trim()||'Custom Rule',
+    topic_filter:document.getElementById('r-topic').value.trim(),
+    condition_val:document.getElementById('r-cond').value.trim(),
+    action_type:document.getElementById('r-type').value,
+    action_target:document.getElementById('r-target').value.trim(),
+    action_payload:document.getElementById('r-payload').value.trim()
+  };
+  if(!body.topic_filter||!body.action_target)return;
+  await fetch('/api/rules',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+  ['r-name','r-topic','r-cond','r-target','r-payload'].forEach(id=>document.getElementById(id).value='');
+  refreshAll();
+}
+async function delRule(id){
+  await fetch('/api/rules',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:'delete',rule_id:id})});
   refreshAll();
 }
 async function loadAutoDpi(){
@@ -1685,7 +1767,7 @@ async function refreshAll(){
     return `<tr><td><b>${esc(d.name)}</b>${d.pinned?' 📌':''}</td><td><code>${esc(d.ip)}</code></td><td><span class="sdot ${d.online?'on':'off'}"></span> ${d.online?'On':'Off'}</td><td>${d.ip?`<button class="btn sec sm" style="border-color:${isEx?'var(--ok)':'var(--border)'};color:${isEx?'var(--ok)':'var(--muted)'}" onclick="toggleExempt('${esc(d.ip)}',${!isEx})">${isEx?'Exempt':'Auto-DPI'}</button>`:'-'}</td><td>${d.wol_capable?`<button class="btn sm" onclick="wakeDevice('${esc(d.mac)}','${esc(d.name)}')">Wake</button>`:'-'}</td></tr>`;
   }).join('');
   const aut=st.automation||{};
-  document.getElementById('rules-list').innerHTML=(aut.rules||[]).map(r=>`<div class="svc"><span><b>${esc(r.name)}</b> (<code>${esc(r.topic_filter)}</code> → ${esc(r.action_type)})</span><span>${r.triggered_count}x</span></div>`).join('');
+  document.getElementById('rules-list').innerHTML=(aut.rules||[]).map(r=>`<div class="svc"><span><b>${esc(r.name)}</b> (<code>${esc(r.topic_filter)}</code> → ${esc(r.action_type)}: <code>${esc(r.action_target)}</code>)</span><span class="row" style="gap:6px"><span>${r.triggered_count}x</span><button class="btn sec sm" style="color:var(--bad)" onclick="delRule(${r.id})">×</button></span></div>`).join('');
   document.getElementById('mqtt-log').innerHTML=(aut.recent_mqtt||[]).map(e=>`<div>[${esc(e.ts)}] <code>${esc(e.topic)}</code> = ${esc(e.payload)}</div>`).join('')||'No recent events';
   loadAutoDpi();
 }
@@ -1696,12 +1778,16 @@ async function openSettings(){
   document.getElementById('s-model').value=s.llm_model||'gemini-2.5-flash';
   document.getElementById('s-key').value=s.llm_api_key||'';
   document.getElementById('s-url').value=s.llm_base_url||'https://generativelanguage.googleapis.com/v1beta/openai/chat/completions';
-  document.getElementById('s-mac').value=s.laptop_mac||'00:11:22:33:44:55';
+  document.getElementById('s-mac').value=s.laptop_mac||'';
+  document.getElementById('s-bcast').value=s.lan_broadcast||'';
+  document.getElementById('s-cf-url').value=s.cf_tunnel_url||'';
   document.getElementById('s-ddns-en').checked=(s.cf_ddns_enabled==='1');
   document.getElementById('s-cf-token').value=s.cf_api_token||'';
   document.getElementById('s-cf-zone').value=s.cf_zone_id||'';
   document.getElementById('s-cf-rec').value=s.cf_record_name||'';
   document.getElementById('s-cf-st').textContent='DDNS Status: '+(s.cf_last_status||'Not configured');
+  document.getElementById('s-tg-token').value=s.telegram_bot_token||'';
+  document.getElementById('s-tg-chat').value=s.telegram_chat_id||'';
   document.getElementById('settings-modal').classList.add('open');
 }
 function closeSettings(){document.getElementById('settings-modal').classList.remove('open');}
@@ -1712,10 +1798,14 @@ async function saveSettings(){
     llm_api_key:document.getElementById('s-key').value.trim(),
     llm_base_url:document.getElementById('s-url').value.trim(),
     laptop_mac:document.getElementById('s-mac').value.trim(),
+    lan_broadcast:document.getElementById('s-bcast').value.trim(),
+    cf_tunnel_url:document.getElementById('s-cf-url').value.trim(),
     cf_ddns_enabled:document.getElementById('s-ddns-en').checked?'1':'0',
     cf_api_token:document.getElementById('s-cf-token').value.trim(),
     cf_zone_id:document.getElementById('s-cf-zone').value.trim(),
-    cf_record_name:document.getElementById('s-cf-rec').value.trim()
+    cf_record_name:document.getElementById('s-cf-rec').value.trim(),
+    telegram_bot_token:document.getElementById('s-tg-token').value.trim(),
+    telegram_chat_id:document.getElementById('s-tg-chat').value.trim()
   };
   await fetch('/api/config',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
   closeSettings();

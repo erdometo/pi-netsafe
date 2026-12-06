@@ -1,6 +1,14 @@
 {
-  "redirect_ip": "192.168.1.9",
+  "redirect_ip": "auto",
   "upstream_sni_proxy": "",
   "clean_ttl_sec": 21600,
-  "blocked_dns_ttl": 30
+  "blocked_dns_ttl": 30,
+  "pihole_http_port": 8088,
+  "pihole_https_port": 8443,
+  "local_hosts": [
+    "pi.hole",
+    "pi.local",
+    "pizero",
+    "localhost"
+  ]
 }

@@ -1,15 +1,16 @@
-# 🛡️ Pi-Zero Sentinel — Zero-Bottleneck Home Network & Auto-DPI Appliance
+# 🛡️ Pi-NetSafe — Zero-Bottleneck Home & Mobile Network Appliance
 
 ![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)
-![Hardware: Raspberry Pi Zero / 2W / 3 / 4 / 5](https://img.shields.io/badge/Hardware-Raspberry%20Pi%20(ARMv6%2B)-c51a4a.svg)
+![Hardware: Any Raspberry Pi (ARMv6+)](https://img.shields.io/badge/Hardware-Any%20Raspberry%20Pi%20(ARMv6%2B)-c51a4a.svg)
 ![RAM: <20 MB Sentinel](https://img.shields.io/badge/Sentinel%20RAM-%3C20%20MB-22c55e.svg)
 ![Python: 3.9+ Zero-Deps](https://img.shields.io/badge/Python-3.9%2B%20(stdlib%20only)-38bdf8.svg)
+![MCP: JSON-RPC 2.0](https://img.shields.io/badge/MCP-JSON--RPC%202.0-818cf8.svg)
 
-Turn a **$10, 5-watt Raspberry Pi Zero (`475 MB` RAM)** into a full-featured home network appliance — **without replacing your stock ISP router** and **without bottlenecking your Gigabit internet**.
+Turn **any Raspberry Pi** (even a **$10, 5-watt Pi Zero** with `475 MB` RAM) into a full-featured home & mobile network appliance — **without replacing your stock ISP router** and **without bottlenecking your Gigabit internet**.
 
-> **What makes this project unique?**
-> Most home DPI-bypass setups either force you to install software on every device, replace your ISP router with OpenWrt, or route 100% of your home traffic through a slow single-core Pi.
-> **Pi-Zero Sentinel** keeps your stock ISP router untouched and routes **99% of normal traffic 1-hop direct at full Gigabit speed**, while **dynamically detecting and transparently handing over only DPI-blocked domains** to the Pi's Zapret (`nfqws`) engine — paired with Zero-Wait DNSSEC (`0–2 ms` cached), native IPv6, Tailscale Exit Node, Cloudflare Zero Trust, and a `<20 MB` RAM AI-powered control plane.
+> **What makes Pi-NetSafe unique?**
+> Most home DPI-bypass setups either force you to install software on every device, replace your ISP router with OpenWrt, or route 100% of your home traffic through a slow Pi.
+> **Pi-NetSafe** keeps your stock ISP router untouched and routes **99% of normal traffic 1-hop direct at full Gigabit speed**, while **dynamically detecting and transparently handing over only DPI-blocked domains** to the Pi's Zapret (`nfqws`) engine — paired with Zero-Wait IPv6 DNSSEC (`0–2 ms` cached), Tailscale P2P/Exit Node, WireGuard, Cloudflare Zero Trust, and **Sentinel v2.2** (a `<20 MB` RAM AI chatbot, MCP Server, MQTT home automation engine, WoL manager & DDNS controller).
 
 ---
 
@@ -135,17 +136,57 @@ xychart-beta
 
 ---
 
-## 🖥️ Sentinel v2.1 Dashboard Features
+## 🖥️ Sentinel v2.2 Dashboard Features
 
-Sentinel (`pi-configs/agent_server.py`) is a **single-file, zero-dependency Python 3** web app (`<20 MB` RAM) accessible locally or remotely via Cloudflare Zero Trust:
+Sentinel (`pi-configs/agent_server.py`) is a **single-file, zero-dependency Python 3** control plane (`<20 MB` RAM) accessible on LAN or remotely via Cloudflare Zero Trust / Tailscale:
 
-- **🤖 Interactive AI Chatbot (12 Live Tools):** Plug in a **Google Gemini** (`gemini-2.5-flash` / `2.5-pro`), OpenAI, or local Ollama key — or use the built-in zero-key Edge Tool Router. Ask *"Run a health audit"*, *"Wake MSI"*, or *"Is discord.com blocked by DPI?"*.
-- **🩺 9-Service Health Matrix + Live Log Viewer:** Click any service (`pihole-FTL`, `unbound`, `auto-dpi`, `zapret-gateway`, `tailscaled`, `cloudflared`, `mosquitto`, `pi-agent`) to inspect live `journalctl` logs or restart it with one click.
-- **🔌 Multi-Device Wake-on-LAN & LAN Registry:** Live Online/Offline status for all pinned DHCP devices, 1-click **Wake** buttons for PCs, and per-device **Auto-DPI / Exempt** firewall toggles.
-- **🔬 Auto-DPI Live Probe & 24h Pi-hole Analytics:** Test any domain with a live Raw-TLS vs. Zapret-TLS probe, add/remove domains, and view 24h Top Blocked Domains & Top Clients.
+- **🤖 Interactive AI Chatbot (12 Live Tools):** Plug in a **Google Gemini** (`gemini-2.5-flash` / `2.5-pro`), OpenAI, or local Ollama key — or use the built-in zero-key Edge Tool Router. Ask *"Run a health audit"*, *"Wake my PC"*, or *"Is discord.com blocked by DPI?"*.
+- **🩺 9-Service Health Matrix + Live Log Viewer:** Click any service (`pihole-FTL`, `unbound`, `auto-dpi`, `zapret-gateway`, `pihole-dns-fw`, `tailscaled`, `cloudflared`, `mosquitto`, `pi-agent`) to inspect live `journalctl` logs or restart it with one click.
+- **🔌 Universal Wake-on-LAN & LAN Registry:** Live Online/Offline status for all pinned & active DHCP/ARP devices, 1-click **Wake** buttons for any LAN machine, and per-device **Auto-DPI / Exempt** firewall toggles.
+- **🔬 Auto-DPI Live Probe & 24h Pi-hole Analytics:** Run live Raw-TLS vs. Zapret-TLS probes on any domain, add/remove domains, and inspect 24h Top Blocked Domains & Top Clients.
 - **📈 Zero-Dependency 24h SVG Sparklines:** Rolling 24-hour SQLite graphs for CPU Temp, RAM %, and Cloudflare IPv4/IPv6 latency.
 - **🌍 Cloudflare IPv6 DDNS Updater:** Automatically keeps a Cloudflare `AAAA` record synced whenever your ISP rotates your dynamic IPv6 prefix.
-- **🔌 Built-in MCP Server (`/mcp`):** Exposes all 12 home-network tools over JSON-RPC 2.0 Model Context Protocol.
+
+---
+
+## 🔌 Built-in MCP Server (Model Context Protocol)
+
+Sentinel exposes a native **JSON-RPC 2.0 MCP Server** at `http://<PI_IP>:8080/mcp` (and tool discovery at `GET /mcp/tools`) so external AI agents (Antigravity, Claude Desktop, Cursor, or custom scripts) can directly inspect and control your home network:
+
+- **12 Exposed MCP Tools:** `get_system_telemetry`, `health_audit`, `lan_devices`, `wake_on_lan`, `auto_dpi`, `pihole_analytics`, `pihole_control`, `mqtt_publish`, `automation_rules`, `remote_access_status`, `network_diagnostics`, and `service_logs`.
+- **Quick Test:**
+  ```bash
+  curl -s -X POST http://<PI_IP>:8080/mcp \
+    -H "Content-Type: application/json" \
+    -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"health_audit","arguments":{}}}'
+  ```
+
+---
+
+## 🏡 Lightweight MQTT Home Automation & Telegram Bot
+
+Instead of running heavy Node-RED (`150+ MB` RAM), Sentinel includes a **pure-Python MQTT 3.1.1 event engine** + SQLite rule builder right in the **MQTT & Rules** tab:
+
+- **Event-Driven Rules (`IF topic/payload MATCHES -> DO action`):**
+  - `wol`: Trigger Wake-on-LAN Magic Packets (e.g., `home/pc/wake = 1` wakes your workstation from Home Assistant, phone shortcut, or smart button).
+  - `mqtt_pub`: Publish chained MQTT responses (e.g., `home/ping -> home/pong` heartbeats).
+  - `shell`: Execute custom local commands on the Pi.
+- **Built-in Telegram Bot Poller:** Enter a Telegram Bot Token & Allowed Chat ID in **Settings** to chat with your Sentinel AI agent and control Pi-hole/WoL/Auto-DPI directly from Telegram.
+
+---
+
+## ⚙️ Full Configuration (Zero Hardcoded Assumptions)
+
+Every network parameter is auto-detected during install and stored cleanly in **`/etc/pi-netsafe.conf`** (or editable live in Sentinel's **Settings** modal):
+
+| Setting | Location | Description |
+| :--- | :--- | :--- |
+| `LAN_IFACE`, `LAN_IP`, `LAN_SUBNET`, `LAN_BROADCAST` | `/etc/pi-netsafe.conf` | Auto-detected interface & subnet (works on `192.168.0.x`, `192.168.1.x`, `10.0.0.x`, `eth0`/`wlan0`) |
+| `ZAPRET_OPTS` | `/etc/pi-netsafe.conf` | Customize `nfqws` desync flags for any ISP |
+| `EXEMPT_IPS` / `/etc/pi-netsafe-exempt.list` | `/etc/pi-netsafe.conf` + UI | Devices that bypass Auto-DPI (also toggleable 1-click in the UI) |
+| `SENTINEL_PORT`, `PIHOLE_HTTP_PORT`, `MQTT_PORT` | `/etc/pi-netsafe.conf` | Custom service ports (`8080`, `8088`, `1883`) |
+| `upstream_sni_proxy`, `local_hosts` | `/opt/auto-dpi/config.json` | Optional VPS SNI proxy for 100+ Mbps geo-unblocking |
+| Gemini / OpenAI / Ollama, WoL MAC, Cloudflare DDNS, Telegram | Sentinel UI -> Settings | Masked secret storage in local SQLite |
 
 ---
 
@@ -177,7 +218,7 @@ Because Pi-Zero Sentinel works as a **sidecar**, you only need 4 quick settings 
 Works on **Raspberry Pi Zero (ARMv6), Pi Zero 2 W, Pi 3, Pi 4, and Pi 5** running Debian / DietPi / Raspberry Pi OS:
 
 ```bash
-git clone https://github.com/YOUR_USERNAME/pi-netsafe.git
+git clone https://github.com/erdometo/pi-netsafe.git
 cd pi-netsafe
 sudo bash scripts/build-deps.sh   # Compiles zapret (nfqws) for your CPU & installs Tailscale/cloudflared
 sudo bash scripts/install.sh      # Interactive setup (or --all for full unattended install)
@@ -214,11 +255,14 @@ The interactive installer lets you choose which modules to install:
 │   ├── build-deps.sh             # Architecture-aware builder (zapret, Tailscale, cloudflared)
 │   └── install.sh                # Modular automated installer for any Raspberry Pi
 ├── pi-configs/
-│   ├── agent_server.py           # Sentinel v2.1 (Single-file, zero-dep Python 3)
+│   ├── pi-netsafe.conf.example   # Central configuration template (/etc/pi-netsafe.conf)
+│   ├── agent_server.py           # Sentinel v2.2 (AI, MCP, MQTT, WoL, Metrics, DDNS)
 │   ├── auto_dpi.py               # Dynamic Auto-DPI DNS shim + transparent SNI proxy
+│   ├── auto_dpi_config.json      # Auto-DPI config (auto IP detection + optional VPS proxy)
 │   ├── unbound-pi.conf           # Zero-Wait IPv6 Recursive DNSSEC config
 │   ├── pihole-dns-fw.sh          # IPv4/IPv6 DNS firewall + AUTODPI_DNS split
-│   ├── zapret_gateway.sh         # Zapret nfqws DPI desync wrapper
+│   ├── zapret_gateway.sh         # Configurable Zapret nfqws DPI desync wrapper
+│   ├── zapret-gateway.service    # Systemd unit for Zapret gateway
 │   └── *.service                 # Hardened systemd unit files
 └── docs/
     ├── ARCHITECTURE_AND_HISTORY.md

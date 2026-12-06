@@ -26,9 +26,7 @@ BypassMark = 0x40000000
 
 LOCAL_HOSTS = {
     "", "pi.hole", "pi.local", "pizero", "dietpi", "localhost",
-    "pizero.tailnet-xxxx.ts.net", "pihole.example.com",
-    "sentinel.example.com",
-    "127.0.0.1", "192.168.1.9", "100.64.0.10", "::1"
+    "127.0.0.1", "::1"
 }
 SKIP_SUFFIXES = (
     ".arpa", ".local", ".lan", ".home", ".internal", ".ts.net",
@@ -36,10 +34,13 @@ SKIP_SUFFIXES = (
 )
 
 DEFAULT_CFG = {
-    "redirect_ip": "192.168.1.9",
-    "upstream_sni_proxy": "",  # Empty = local Zapret; set to VPS IP in Phase 4 for 100+ Mbps
+    "redirect_ip": "auto",
+    "upstream_sni_proxy": "",  # Empty = local Zapret; set to VPS IP for 100+ Mbps upstream proxy
     "clean_ttl_sec": 21600,
-    "blocked_dns_ttl": 30
+    "blocked_dns_ttl": 30,
+    "pihole_http_port": 8088,
+    "pihole_https_port": 8443,
+    "local_hosts": []
 }
 
 cfg = dict(DEFAULT_CFG)
@@ -49,8 +50,19 @@ probing_now = set()
 probe_sem = None
 
 
+def _detect_lan_ip() -> str:
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.connect(("1.1.1.1", 80))
+        ip = s.getsockname()[0]
+        s.close()
+        return ip
+    except Exception:
+        return "127.0.0.1"
+
+
 def load_files():
-    global cfg, blocked_domains
+    global cfg, blocked_domains, PIHOLE_HTTP, PIHOLE_HTTPS
     os.makedirs("/opt/auto-dpi", exist_ok=True)
     if os.path.exists(CONFIG_PATH):
         try:
@@ -61,10 +73,22 @@ def load_files():
     else:
         with open(CONFIG_PATH, "w", encoding="utf-8") as f:
             json.dump(cfg, f, indent=2)
+    if not cfg.get("redirect_ip") or cfg.get("redirect_ip") == "auto":
+        cfg["redirect_ip"] = _detect_lan_ip()
+    PIHOLE_HTTP = ("127.0.0.1", int(cfg.get("pihole_http_port", 8088)))
+    PIHOLE_HTTPS = ("127.0.0.1", int(cfg.get("pihole_https_port", 8443)))
+    LOCAL_HOSTS.add(cfg["redirect_ip"])
+    LOCAL_HOSTS.add(socket.gethostname().lower())
+    for h in cfg.get("local_hosts") or []:
+        LOCAL_HOSTS.add(str(h).strip().lower())
     if os.path.exists(STATE_PATH):
         try:
             with open(STATE_PATH, "r", encoding="utf-8") as f:
-                blocked_domains = json.load(f)
+                raw = json.load(f)
+                if isinstance(raw, list):
+                    blocked_domains = {str(d).lower(): {"ts": int(time.time()), "ip": "", "reason": "manual"} for d in raw}
+                elif isinstance(raw, dict):
+                    blocked_domains = raw
         except Exception:
             blocked_domains = {}
 

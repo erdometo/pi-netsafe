@@ -1,0 +1,13 @@
+[Unit]
+Description=Pi-NetSafe Zapret (nfqws) DPI Desync Gateway
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/zapret_gateway.sh start
+ExecStop=/usr/local/sbin/zapret_gateway.sh stop
+
+[Install]
+WantedBy=multi-user.target
