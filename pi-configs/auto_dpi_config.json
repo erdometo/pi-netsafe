@@ -1,0 +1,6 @@
+{
+  "redirect_ip": "192.168.1.9",
+  "upstream_sni_proxy": "",
+  "clean_ttl_sec": 21600,
+  "blocked_dns_ttl": 30
+}

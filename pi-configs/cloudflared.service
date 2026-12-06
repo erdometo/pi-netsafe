@@ -1,0 +1,16 @@
+[Unit]
+Description=Cloudflare Tunnel (GOARM=6)
+After=network-online.target time-sync.target
+Wants=network-online.target
+
+[Service]
+Type=notify
+Environment="GOMEMLIMIT=64MiB"
+ExecStart=/usr/local/bin/cloudflared tunnel --no-autoupdate --metrics 127.0.0.1:20241 run --token-file /etc/cloudflared/token
+Restart=on-failure
+RestartSec=5s
+TimeoutStartSec=0
+
+[Install]
+WantedBy=multi-user.target
+

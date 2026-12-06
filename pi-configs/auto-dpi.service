@@ -1,0 +1,14 @@
+[Unit]
+Description=Auto-DPI Dynamic Detector, DNS Shim, and SNI Proxy
+After=network-online.target unbound.service zapret-gateway.service
+Before=pihole-FTL.service
+Wants=unbound.service zapret-gateway.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 /opt/auto-dpi/auto_dpi.py
+Restart=always
+RestartSec=1s
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,12 @@
+# Secrets & local state
+*.db
+*.db-journal
+.mqtt_creds
+.env
+*.token
+*.key
+*.pem
+__pycache__/
+*.pyc
+.DS_Store
+Thumbs.db

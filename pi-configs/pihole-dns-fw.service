@@ -1,0 +1,13 @@
+[Unit]
+Description=Firewall guard for Pi-hole DNS listeningMode=ALL
+After=network-pre.target
+Before=pihole-FTL.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/pihole-dns-fw.sh
+
+[Install]
+WantedBy=multi-user.target
+

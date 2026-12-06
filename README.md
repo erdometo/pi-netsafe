@@ -1,0 +1,222 @@
+# 🛡️ Pi-Zero Sentinel — Zero-Bottleneck Home Network & Auto-DPI Appliance
+
+![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)
+![Hardware: Raspberry Pi Zero / 2W / 3 / 4 / 5](https://img.shields.io/badge/Hardware-Raspberry%20Pi%20(ARMv6%2B)-c51a4a.svg)
+![RAM: <20 MB Sentinel](https://img.shields.io/badge/Sentinel%20RAM-%3C20%20MB-22c55e.svg)
+![Python: 3.9+ Zero-Deps](https://img.shields.io/badge/Python-3.9%2B%20(stdlib%20only)-38bdf8.svg)
+
+Turn a **$10, 5-watt Raspberry Pi Zero (`475 MB` RAM)** into a full-featured home network appliance — **without replacing your stock ISP router** and **without bottlenecking your Gigabit internet**.
+
+> **What makes this project unique?**
+> Most home DPI-bypass setups either force you to install software on every device, replace your ISP router with OpenWrt, or route 100% of your home traffic through a slow single-core Pi.
+> **Pi-Zero Sentinel** keeps your stock ISP router untouched and routes **99% of normal traffic 1-hop direct at full Gigabit speed**, while **dynamically detecting and transparently handing over only DPI-blocked domains** to the Pi's Zapret (`nfqws`) engine — paired with Zero-Wait DNSSEC (`0–2 ms` cached), native IPv6, Tailscale Exit Node, Cloudflare Zero Trust, and a `<20 MB` RAM AI-powered control plane.
+
+---
+
+## 🏗️ System Architecture
+
+```mermaid
+flowchart TB
+    subgraph LAN["🏠 Home LAN (Gigabit Ethernet & Wi-Fi)"]
+        PC["💻 PCs (Gigabit / Local Zapret)<br/>Exempt from Auto-DPI"]
+        PHONES["📱 Phones, Smart TVs & Consoles<br/>Zero client config needed"]
+    end
+
+    subgraph ROUTER["🌐 Stock ISP Fiber Router (Untouched)"]
+        GW["1-Hop Direct Gateway<br/>IPv4 + Native Public IPv6"]
+        FW["IPv6 IP Filter<br/>Blocks ISP Hijacking DNS"]
+    end
+
+    subgraph PI["🍓 Raspberry Pi Zero Sidecar (5W / 475 MB RAM)"]
+        PIHOLE["Pi-hole v6 + Unbound DNSSEC<br/>Zero-Wait IPv6 Cache (0–2 ms)"]
+        AUTODPI["Dynamic Auto-DPI (:5336)<br/>Raw TLS vs Zapret Probe"]
+        ZAPRET["Zapret nfqws<br/>DPI Desync Engine"]
+        SENTINEL["Sentinel v2.1 (:8080)<br/>Gemini AI • WoL • Metrics • DDNS"]
+        REMOTE["Tailscale Exit Node<br/>+ Cloudflare Tunnel"]
+    end
+
+    PC -- "Normal + Exempt Traffic (1 Gbps)" --> GW
+    PHONES -- "Normal Traffic (Full Speed)" --> GW
+    PHONES -- "DNS (:53 -> :5336)" --> AUTODPI
+    AUTODPI -- "1. Ad-block check" --> PIHOLE
+    AUTODPI -- "2. Confirmed DPI-blocked ONLY" --> ZAPRET
+    ZAPRET --> GW
+    PIHOLE -- "DNSSEC Root Lookup (IPv6 + IPv4)" --> GW
+    REMOTE -. "Encrypted Remote Access" .-> SENTINEL
+```
+
+---
+
+## ⚡ How Dynamic Auto-DPI Handover Works
+
+Unlike static blocklists that go stale or VPNs that slow down your whole house, **Dynamic Auto-DPI** automatically discovers ISP DPI blocks in real time while ensuring Pi-hole ad-blocking always wins:
+
+```mermaid
+sequenceDiagram
+    participant Dev as 📱 Phone / Smart TV
+    participant AD as 🧠 Auto-DPI Shim (:5336)
+    participant PH as 🛡️ Pi-hole v6 + Unbound
+    participant ZP as ⚡ Zapret nfqws
+
+    Dev->>AD: DNS Query (e.g., blocked-site.com)
+    AD->>PH: Forward query to Pi-hole (:53)
+    alt Ad / Tracker Domain
+        PH-->>AD: 0.0.0.0 (Blocked)
+        AD-->>Dev: 0.0.0.0 (Pi-hole always wins)
+    else Legitimate Domain
+        PH-->>AD: Real IP (e.g., 104.18.x.x)
+        AD-->>Dev: Real IP (1-hop direct, zero delay)
+        Note over AD,ZP: Background Probe: Raw TLS (SO_MARK) vs Zapret TLS
+        alt Raw TLS Fails 2x & Zapret Succeeds
+            AD->>AD: Persist domain to blocked_domains.json
+            Note over Dev,ZP: Subsequent requests return Pi IP -> Transparent SNI Proxy -> Zapret
+        end
+    end
+```
+
+---
+
+## 📊 Real-World Benchmarks & Comparison
+
+Measured on a **Raspberry Pi Zero Rev 1.3 (`1100 MHz` ARMv6, `475 MB` RAM)** behind **Turkcell Superonline Fiber (IPv4 CGNAT + Native IPv6)**:
+
+### Visual Latency Improvement (Lower is Better, ms)
+
+```mermaid
+xychart-beta
+    title "Real-World Latency: Before (IPv4 CGNAT / Cold DNS) vs After (Native IPv6 + Zero-Wait)"
+    x-axis ["Google Ping", "Cloudflare Ping", "DNS (Returning)", "Google TTFB", "Cloudflare TTFB"]
+    y-axis "Latency (ms)" 0 --> 550
+    bar [44, 46, 210, 428, 527]
+    bar [18, 42, 2, 308, 372]
+```
+
+### Latency & DNS Speed Breakdown
+| Metric | Before (IPv4 CGNAT / Default) | After (Native IPv6 + Zero-Wait) | Improvement |
+| :--- | :---: | :---: | :---: |
+| **LAN RTT (`PC -> Router / Pi`)** | `1.0 ms` | **`1.0 ms`** *(0 jitter)* | Optimal |
+| **Google WAN RTT** | `43.8 ms` *(spiked to 117 ms)* | **`18.0 ms`** *(0 jitter)* | **-25.8 ms (2.4× faster)** |
+| **Cloudflare WAN RTT** | `46.0 ms` | **`42.0 ms`** *(0 jitter)* | **-4.0 ms** |
+| **HTTPS TTFB (`google.com`)** | `428 ms` *(TLS 213 ms)* | **`308 ms`** *(TLS 98 ms)* | **-120 ms faster** |
+| **HTTPS TTFB (`cloudflare.com`)** | `527 ms` *(TLS 353 ms)* | **`372 ms`** *(TLS 198 ms)* | **-155 ms faster** |
+| **Pi-hole Cached DNS** | `10 ms` | **`0–2 ms`** *(sub-ms on Pi)* | **Instant** |
+| **Unbound Returning Domains** | `210 ms` *(cold)* | **`~1–10 ms`** *(`serve-expired`)* | **~20× faster** |
+
+### Why This Beats Other Setups
+| Feature | Stock ISP Router | Commercial VPN | Full-Traffic Pi Gateway | **Pi-Zero Sentinel (This Project)** |
+| :--- | :---: | :---: | :---: | :---: |
+| **Normal Internet Speed** | Full (1 Gbps) | 50–300 Mbps | Bottlenecked by Pi | **Full 1 Gbps (1-hop direct)** |
+| **DPI Bypass (All Devices)** | ❌ Blocked | ✅ Yes | ✅ Yes | **✅ Auto-detected, zero client apps** |
+| **Ad & Tracker Blocking** | ❌ None | ⚠️ Basic | ✅ Pi-hole | **✅ Pi-hole v6 (1M+ domains) + DNSSEC** |
+| **Cached DNS Latency** | `25–50 ms` (ISP) | `40–80 ms` | `2–10 ms` | **`0–2 ms` (Zero-Wait IPv6)** |
+| **Gaming / WAN Ping** | CGNAT jitter | +20–60 ms VPN | Extra hop | **`18 ms` Native IPv6 (0 jitter)** |
+| **Hardware Cost** | Free | $5–10/mo | $10–50 | **~$10 one-time (5W Pi Zero)** |
+| **Replaces ISP Router?** | — | No | Often | **No — stock router untouched** |
+
+### Resource Footprint on Pi Zero (`475 MB` RAM + `255 MB` ZRAM)
+| Service | RAM (RSS) | Purpose |
+| :--- | :---: | :--- |
+| **Sentinel v2.1 (`pi-agent`)** | `~18 MB` | Web UI, Gemini AI, WoL, Metrics, DDNS, MQTT, MCP |
+| **Pi-hole v6 + Unbound** | `~65 MB` | Ad-blocking (1M+ domains), DHCP, Recursive DNSSEC |
+| **Auto-DPI + Zapret** | `~14 MB` | Dynamic DPI detection & transparent SNI handover |
+| **Tailscale + Cloudflared** | `~60 MB` | Subnet Router, Exit Node, Zero Trust HTTPS Tunnel |
+| **Total Used** | **`~155 MB`** | **~32% of 475 MB RAM** (`~40°C` idle) |
+
+---
+
+## 🖥️ Sentinel v2.1 Dashboard Features
+
+Sentinel (`pi-configs/agent_server.py`) is a **single-file, zero-dependency Python 3** web app (`<20 MB` RAM) accessible locally or remotely via Cloudflare Zero Trust:
+
+- **🤖 Interactive AI Chatbot (12 Live Tools):** Plug in a **Google Gemini** (`gemini-2.5-flash` / `2.5-pro`), OpenAI, or local Ollama key — or use the built-in zero-key Edge Tool Router. Ask *"Run a health audit"*, *"Wake MSI"*, or *"Is discord.com blocked by DPI?"*.
+- **🩺 9-Service Health Matrix + Live Log Viewer:** Click any service (`pihole-FTL`, `unbound`, `auto-dpi`, `zapret-gateway`, `tailscaled`, `cloudflared`, `mosquitto`, `pi-agent`) to inspect live `journalctl` logs or restart it with one click.
+- **🔌 Multi-Device Wake-on-LAN & LAN Registry:** Live Online/Offline status for all pinned DHCP devices, 1-click **Wake** buttons for PCs, and per-device **Auto-DPI / Exempt** firewall toggles.
+- **🔬 Auto-DPI Live Probe & 24h Pi-hole Analytics:** Test any domain with a live Raw-TLS vs. Zapret-TLS probe, add/remove domains, and view 24h Top Blocked Domains & Top Clients.
+- **📈 Zero-Dependency 24h SVG Sparklines:** Rolling 24-hour SQLite graphs for CPU Temp, RAM %, and Cloudflare IPv4/IPv6 latency.
+- **🌍 Cloudflare IPv6 DDNS Updater:** Automatically keeps a Cloudflare `AAAA` record synced whenever your ISP rotates your dynamic IPv6 prefix.
+- **🔌 Built-in MCP Server (`/mcp`):** Exposes all 12 home-network tools over JSON-RPC 2.0 Model Context Protocol.
+
+---
+
+## 🧰 Tech Stack
+
+| Layer | Technologies Used |
+| :--- | :--- |
+| **DNS & Privacy** | **Pi-hole v6** (1M+ blocklists + DHCPv4), **Unbound** (Recursive DNSSEC + Zero-Wait IPv6 `serve-expired`) |
+| **Anti-DPI Engine** | **Zapret (`nfqws`)**, **Dynamic Auto-DPI** (async Python DNS shim + transparent SNI proxy + `SO_MARK` TLS probe) |
+| **VPN & Remote Access** | **WireGuard** (`wireguard-tools` + `qrencode`), **Tailscale** (Subnet Router + Exit Node + MagicDNS), **Cloudflare Zero Trust Tunnel (`cloudflared`)** |
+| **Control Plane & AI** | **Sentinel v2.1** (Zero-dependency Python 3 + SQLite + Inline SVG), **Google Gemini API** (Function Calling), **MCP (JSON-RPC 2.0)** |
+| **Automation & OS** | **Mosquitto MQTT 3.1.1**, **Wake-on-LAN (Magic Packet)**, **Cloudflare IPv6 DDNS**, **DietPi / Debian Bookworm + ZRAM** |
+
+---
+
+## 🌐 Router Configuration Guide (ZTE H3600 V9 & Any ISP Fiber Router)
+
+Because Pi-Zero Sentinel works as a **sidecar**, you only need 4 quick settings on your stock ISP router:
+
+1. **Pin Your Pi's IP:** Reserve a static IP for your Pi (e.g., `192.168.1.9`) — or disable the router's **DHCPv4 Server** and enable **Pi-hole DHCPv4** (recommended, prevents ISP Secondary DNS leaks).
+2. **IPv6 DHCPv6 DNS:** In **LAN -> IPv6 -> DHCPv6 Server**, set **DNS Delegate Type = Manual** and enter your Pi's link-local IPv6 address (find it via `ip -6 addr show eth0 | grep fe80`, e.g., `fe80::xxxx:xxxx:xxxx:xxxx`). Leave **RA Service = On** so your router continues handling native IPv6 prefix delegation at full speed.
+3. **Block ISP IPv6 DNS Hijacking (Optional but Recommended):** In **Security -> Firewall -> IP Filter (IPv6)**, add a `Drop` rule from `LAN -> WAN_INTERNET` targeting your ISP's IPv6 DNS prefix (e.g., `2a02:e0:4f10::/48` on Turkcell Superonline) so devices cannot leak past Pi-hole.
+4. **Direct IPv6 Tailscale / WireGuard (Optional):** Add an `Accept` rule from `WAN_INTERNET -> LAN` for `UDP 41641` (Tailscale) or `UDP 51820` (WireGuard) to your Pi's global IPv6 address for direct peer-to-peer connections behind IPv4 CGNAT.
+
+---
+
+## 🚀 Quick Start (Automated Installer)
+
+Works on **Raspberry Pi Zero (ARMv6), Pi Zero 2 W, Pi 3, Pi 4, and Pi 5** running Debian / DietPi / Raspberry Pi OS:
+
+```bash
+git clone https://github.com/YOUR_USERNAME/pizero-home-infra.git
+cd pizero-home-infra
+sudo bash scripts/build-deps.sh   # Compiles zapret (nfqws) for your CPU & installs Tailscale/cloudflared
+sudo bash scripts/install.sh      # Interactive setup (or --all for full unattended install)
+```
+
+The interactive installer lets you choose which modules to install:
+1. **Unbound Zero-Wait IPv6 DNSSEC** + Pi-hole v6 `Restart=always` hardening
+2. **Dynamic Auto-DPI + Zapret Gateway** + `AUTODPI_DNS` firewall
+3. **Pi-Zero Sentinel v2.1** (Dashboard, AI Chatbot, WoL, Metrics, DDNS, MQTT)
+4. **Tailscale** (Subnet Router + Exit Node) & **Cloudflare Tunnel** (`cloudflared`)
+
+> For non-interactive full installation: `sudo bash scripts/install.sh --all`
+
+---
+
+## 🧩 Hardware Recommendations
+
+| Component | Recommended | Avoid |
+| :--- | :--- | :--- |
+| **SBC** | Raspberry Pi Zero / Zero 2 W / Pi 4 | — |
+| **USB Ethernet** | **Realtek RTL8153** (`USB 2.0/3.0`, `~140–200 Mbps` on Pi Zero) | CoreChip `SR9700` / `DM9601` (stuck at `12 Mbps` USB 1.1 & drops IPv6 multicast!) |
+| **Power** | Stable `5V / 2A+` supply | Underpowered USB ports |
+
+---
+
+## 📁 Repository Structure
+
+```text
+├── README.md                     # Architecture, benchmarks & quick-start guide
+├── LICENSE                       # MIT License
+├── CONTRIBUTING.md               # Contribution & PR guidelines
+├── SECURITY.md                   # Security hardening & disclosure policy
+├── scripts/
+│   ├── build-deps.sh             # Architecture-aware builder (zapret, Tailscale, cloudflared)
+│   └── install.sh                # Modular automated installer for any Raspberry Pi
+├── pi-configs/
+│   ├── agent_server.py           # Sentinel v2.1 (Single-file, zero-dep Python 3)
+│   ├── auto_dpi.py               # Dynamic Auto-DPI DNS shim + transparent SNI proxy
+│   ├── unbound-pi.conf           # Zero-Wait IPv6 Recursive DNSSEC config
+│   ├── pihole-dns-fw.sh          # IPv4/IPv6 DNS firewall + AUTODPI_DNS split
+│   ├── zapret_gateway.sh         # Zapret nfqws DPI desync wrapper
+│   └── *.service                 # Hardened systemd unit files
+└── docs/
+    ├── ARCHITECTURE_AND_HISTORY.md
+    ├── OPERATIONS_RUNBOOK.md
+    └── PHASE_4_5_ROADMAP.md
+```
+
+---
+
+## 📜 License
+
+Released under the [MIT License](LICENSE). Contributions, PRs, and ISP-specific Zapret profiles are welcome!

@@ -1,0 +1,23 @@
+[Unit]
+Description=Tailscale node agent (GOARM=6)
+Wants=network-pre.target
+After=network-pre.target NetworkManager.service systemd-resolved.service
+StartLimitIntervalSec=0
+StartLimitBurst=0
+
+[Service]
+Type=notify
+Environment="GOMEMLIMIT=64MiB"
+ExecStartPre=/bin/sh -c 'modprobe tun 2>/dev/null || true; mkdir -p /var/lib/tailscale /run/tailscale'
+ExecStart=/usr/local/sbin/tailscaled --state=/var/lib/tailscale/tailscaled.state --socket=/run/tailscale/tailscaled.sock --port=41641
+ExecStopPost=/usr/local/sbin/tailscaled --cleanup
+Restart=on-failure
+RuntimeDirectory=tailscale
+RuntimeDirectoryMode=0755
+StateDirectory=tailscale
+StateDirectoryMode=0700
+CacheDirectory=tailscale
+CacheDirectoryMode=0750
+
+[Install]
+WantedBy=multi-user.target
