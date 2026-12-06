@@ -124,6 +124,17 @@ xychart-beta
 
 ---
 
+## 🌍 Take Your Home Network Anywhere (Tailscale + Native IPv6)
+
+**Pi-NetSafe** doesn't stop at your front door. Connect your phone, laptop, or tablet to **Tailscale**, and every device automatically inherits your home network stack anywhere in the country (4G/5G, hotel, or café Wi-Fi):
+
+- **Sub-10 ms Ad-Free, DPI-Free Browsing Anywhere:** With Tailscale **Global DNS Override** pointed at your Pi, every mobile/remote device gets Pi-hole ad-blocking (1M+ domains) + Unbound Zero-Wait DNSSEC + **Dynamic Auto-DPI** automatically — normal traffic stays fast on your local cellular/Wi-Fi link while DPI-blocked domains seamlessly hand over to your Pi.
+- **Home Fiber Exit Node on Untrusted Wi-Fi:** Toggle the Pi's **Tailscale Exit Node** with one tap on public Wi-Fi to encrypt 100% of your traffic and exit through your home fiber IP.
+- **Direct P2P Behind IPv4 CGNAT (Native IPv6 Leverage):** Even when your ISP puts IPv4 behind CGNAT, opening `UDP 41641` to your Pi's native public IPv6 address lets Tailscale establish **direct, low-latency peer-to-peer WireGuard tunnels** instead of falling back to slow DERP relays.
+- **LAN Subnet Access:** Reach your home NAS, printer, router, or Wake-on-LAN PCs (`192.168.1.0/24`) remotely as if you were sitting on your couch.
+
+---
+
 ## 🖥️ Sentinel v2.1 Dashboard Features
 
 Sentinel (`pi-configs/agent_server.py`) is a **single-file, zero-dependency Python 3** web app (`<20 MB` RAM) accessible locally or remotely via Cloudflare Zero Trust:
