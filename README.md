@@ -166,8 +166,8 @@ Because Pi-Zero Sentinel works as a **sidecar**, you only need 4 quick settings 
 Works on **Raspberry Pi Zero (ARMv6), Pi Zero 2 W, Pi 3, Pi 4, and Pi 5** running Debian / DietPi / Raspberry Pi OS:
 
 ```bash
-git clone https://github.com/YOUR_USERNAME/pizero-home-infra.git
-cd pizero-home-infra
+git clone https://github.com/YOUR_USERNAME/pi-netsafe.git
+cd pi-netsafe
 sudo bash scripts/build-deps.sh   # Compiles zapret (nfqws) for your CPU & installs Tailscale/cloudflared
 sudo bash scripts/install.sh      # Interactive setup (or --all for full unattended install)
 ```
