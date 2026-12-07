@@ -1,7 +1,9 @@
 #!/bin/sh
 # Pi-NetSafe Zapret (nfqws) DPI Desync Gateway
 [ -f /etc/pi-netsafe.conf ] && . /etc/pi-netsafe.conf
-[ -z "$ZAPRET_OPTS" ] && ZAPRET_OPTS="--dpi-desync=multidisorder --dpi-desync-split-pos=2,midsld --dpi-desync-split-seqovl=1"
+mkdir -p /opt/zapret
+[ -f /opt/zapret/autohostlist.txt ] || echo "discord.com" > /opt/zapret/autohostlist.txt
+[ -z "$ZAPRET_OPTS" ] && ZAPRET_OPTS="--hostlist-auto=/opt/zapret/autohostlist.txt --hostlist-auto-fail-threshold=2 --dpi-desync=multidisorder --dpi-desync-split-pos=2,midsld --dpi-desync-split-seqovl=1"
 
 NFQWS_BIN=""
 for p in /usr/local/bin/nfqws /opt/zapret/nfqws /usr/bin/nfqws; do

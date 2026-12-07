@@ -12,7 +12,7 @@ WG_SUBNET="10.66.66.0/24"
 EXEMPT_IPS=""
 
 # Zapret nfqws DPI Desync Flags (customize for your ISP if needed)
-ZAPRET_OPTS="--dpi-desync=multidisorder --dpi-desync-split-pos=2,midsld --dpi-desync-split-seqovl=1"
+ZAPRET_OPTS="--hostlist-auto=/opt/zapret/autohostlist.txt --hostlist-auto-fail-threshold=2 --dpi-desync=multidisorder --dpi-desync-split-pos=2,midsld --dpi-desync-split-seqovl=1"
 
 # Service Ports
 SENTINEL_PORT="8080"
