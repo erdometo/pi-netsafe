@@ -100,9 +100,9 @@ xychart-beta
 | **LAN RTT (`PC -> Router / Pi`)** | `1.0 ms` | **`1.0 ms`** *(0 jitter)* | Optimal |
 | **Google WAN RTT** | `43.8 ms` *(spiked to 117 ms)* | **`18.0 ms`** *(0 jitter)* | **-25.8 ms (2.4× faster)** |
 | **Cloudflare WAN RTT** | `46.0 ms` | **`42.0 ms`** *(0 jitter)* | **-4.0 ms** |
-| **HTTPS TTFB (`google.com`)** | `428 ms` *(TLS 213 ms)* | **`308 ms`** *(TLS 98 ms)* | **-120 ms faster** |
-| **HTTPS TTFB (`cloudflare.com`)** | `527 ms` *(TLS 353 ms)* | **`372 ms`** *(TLS 198 ms)* | **-155 ms faster** |
-| **Pi-hole Cached DNS** | `10 ms` | **`0–2 ms`** *(sub-ms on Pi)* | **Instant** |
+| **HTTPS TTFB (`google.com`)** | `428 ms` *(IPv4 TLS 213 ms)* | **`308 ms`** *(IPv6 TLS 98 ms; IPv4 TLS **127 ms** w/ `hostlist-auto`)* | **-86 ms TLS / -120 ms TTFB** |
+| **HTTPS TTFB (`cloudflare.com`)** | `527 ms` *(IPv4 TLS 353 ms)* | **`372 ms`** *(IPv6 TLS 198 ms; IPv4 TLS **310 ms** w/ `hostlist-auto`)* | **-43 ms TLS / -155 ms TTFB** |
+| **Pi-hole Cached DNS** | `10 ms` | **`0–5 ms`** *(sub-ms on Pi, `5.4 ms` over LAN IPv6)* | **Instant** |
 | **Unbound Returning Domains** | `210 ms` *(cold)* | **`~1–10 ms`** *(`serve-expired`)* | **~20× faster** |
 
 ### Why This Beats Other Setups
