@@ -12,7 +12,7 @@ Browse the web **safely, privately, and without DPI intervention** using a fast,
 
 > **Why Pi-NetSafe is different:**
 > Most DPI-bypass setups force you to install apps on every device, replace your ISP router with OpenWrt, or bottleneck your Gigabit line through a slow VPN or Pi gateway.
-> **Pi-NetSafe** turns any Raspberry Pi (even a **$10, 5-watt Pi Zero** with `475 MB` RAM) into a zero-bottleneck sidecar: your stock ISP router stays untouched, **99% of normal traffic stays 1-hop direct at full Gigabit speed**, and **only DPI-blocked domains are dynamically detected and handed over** to Zapret (`nfqws`) — all managed by **Sentinel v2.2** (`<20 MB` RAM AI chatbot, MCP Server, MQTT home automation engine, WoL manager & Cloudflare IPv6 DDNS).
+> **Pi-NetSafe** turns any Raspberry Pi (even a **\$5, 5-watt 2015 MagPi #40 Pi Zero Rev 1.3** with `475 MB` RAM!) into a zero-bottleneck sidecar: your stock ISP router stays untouched, **99% of normal traffic stays 1-hop direct at full Gigabit speed**, and **only DPI-blocked domains are dynamically detected and handed over** to Zapret (`nfqws`) — all managed by **Sentinel v2.2** (`<20 MB` RAM AI chatbot, MCP Server, MQTT home automation engine, WoL manager & Cloudflare IPv6 DDNS).
 
 ---
 
@@ -113,8 +113,15 @@ xychart-beta
 | **Ad & Tracker Blocking** | ❌ None | ⚠️ Basic | ✅ Pi-hole | **✅ Pi-hole v6 (1M+ domains) + DNSSEC** |
 | **Cached DNS Latency** | `25–50 ms` (ISP) | `40–80 ms` | `2–10 ms` | **`0–2 ms` (Zero-Wait IPv6)** |
 | **Gaming / WAN Ping** | CGNAT jitter | +20–60 ms VPN | Extra hop | **`18 ms` Native IPv6 (0 jitter)** |
-| **Hardware Cost** | Free | $5–10/mo | $10–50 | **~$10 one-time (5W Pi Zero)** |
+| **Hardware Cost** | Free | $5–10/mo | $10–50 | **~$5 one-time (2015 Pi Zero)** |
 | **Replaces ISP Router?** | — | No | Often | **No — stock router untouched** |
+
+### VPN Exit Node on a 2015 Single-Core Pi Zero (RTL8153 USB 2.0)
+| Transport | Download | Upload | Idle Ping | Loaded Ping |
+| :--- | :---: | :---: | :---: | :---: |
+| **Tailscale (`wireguard-go` userspace)** | `4.4 Mbps` | `5.1 Mbps` | `9 ms` | `71 ms` |
+| **Kernel WireGuard (`wg0` / `wireguard.ko`)** | **`11.8 Mbps`** | **`6.9 Mbps`** | **`5 ms`** | **`11 ms`** |
+| **Raw Unencrypted TCP (`RTL8153`)** | **`74.9 Mbps`** *(100M cable)* | — | **`1.0 ms`** | **`0.0 ms` jitter** |
 
 ### Resource Footprint on Pi Zero (`475 MB` RAM + `255 MB` ZRAM)
 | Service | RAM (RSS) | Purpose |
