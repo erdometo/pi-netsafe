@@ -1,0 +1,33 @@
+name: Pi-NetSafe CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check Python syntax
+        run: python3 -m py_compile pi-configs/agent_server.py pi-configs/auto_dpi.py
+
+      - name: Compile C sni_splice proxy (strict warnings)
+        run: gcc -O3 -pthread -Wall -Wextra -Werror -o /tmp/sni_splice pi-configs/sni_splice.c
+
+      - name: Check Bash & POSIX shell script syntax
+        run: |
+          bash -n scripts/install.sh
+          bash -n scripts/build-deps.sh
+          sh -n pi-configs/pihole-dns-fw.sh
+          sh -n pi-configs/zapret_gateway.sh
+
+      - name: Validate JSON configs
+        run: python3 -c "import json; json.load(open('pi-configs/auto_dpi_config.json'))"
+
+      - name: Check for leaked secrets or private keys
+        run: |
+          ! grep -rnE "BEGIN (RSA|OPENSSH|EC) PRIVATE KEY|AIzaSy[0-9A-Za-z_-]{20,}" --exclude-dir=.git .

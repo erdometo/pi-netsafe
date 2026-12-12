@@ -107,20 +107,32 @@ if ask_yes_no "Install Zapret Gateway, Dynamic Auto-DPI & AUTODPI_DNS firewall?"
   install -m 0755 "${CFG_DIR}/zapret_gateway.sh" /usr/local/sbin/zapret_gateway.sh
   install -m 0644 "${CFG_DIR}/zapret-gateway.service" /etc/systemd/system/zapret-gateway.service
   install -m 0644 "${CFG_DIR}/auto-dpi.service" /etc/systemd/system/auto-dpi.service
+  install -m 0644 "${CFG_DIR}/sni-splice.service" /etc/systemd/system/sni-splice.service
   install -m 0755 "${CFG_DIR}/pihole-dns-fw.sh" /usr/local/sbin/pihole-dns-fw.sh
   install -m 0644 "${CFG_DIR}/pihole-dns-fw.service" /etc/systemd/system/pihole-dns-fw.service
   install -m 0644 "${CFG_DIR}/99-pi-2026.conf" /etc/sysctl.d/99-pi-2026.conf
+  install -m 0644 "${CFG_DIR}/50-rtl8153-power.rules" /etc/udev/rules.d/50-rtl8153-power.rules
+  install -m 0644 "${CFG_DIR}/cpu-performance.service" /etc/systemd/system/cpu-performance.service
+
+  # Prevent dhclient from overwriting /etc/resolv.conf with stale router IPv6 DNS
+  mkdir -p /etc/dhcp/dhclient-enter-hooks.d
+  printf '#!/bin/sh\nmake_resolv_conf() { :; }\n' > /etc/dhcp/dhclient-enter-hooks.d/nodnsupdate
+  chmod +x /etc/dhcp/dhclient-enter-hooks.d/nodnsupdate
+
   sysctl --system >/dev/null 2>&1 || true
 
   systemctl daemon-reload
-  systemctl enable --now pihole-dns-fw
+  systemctl enable --now pihole-dns-fw cpu-performance
   if command -v nfqws >/dev/null 2>&1 || [[ -x /opt/zapret/nfqws ]]; then
     systemctl enable --now zapret-gateway
   else
     echo "  -> NOTE: nfqws not built yet. Run 'sudo bash scripts/build-deps.sh' then 'systemctl enable --now zapret-gateway'."
   fi
   systemctl enable --now auto-dpi
-  echo "  -> Auto-DPI (:5336) and DNS firewall active."
+  if [[ -x /opt/auto-dpi/sni_splice ]]; then
+    systemctl enable --now sni-splice
+  fi
+  echo "  -> Auto-DPI (:5336), sni-splice (:80/:443), and DNS firewall active."
 fi
 
 # ------------------------------------------------------------------

@@ -9,8 +9,17 @@ echo "=========================================================="
 echo "  Pi-Zero Sentinel — Dependency Builder (Arch: ${ARCH})"
 echo "=========================================================="
 
+REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+
+build_sni_splice() {
+  echo "[1/4] Compiling zero-copy C splice(2) SNI proxy for ${ARCH}..."
+  mkdir -p /opt/auto-dpi
+  gcc -O3 -s -pthread -Wall -Wextra -o /opt/auto-dpi/sni_splice "${REPO_DIR}/pi-configs/sni_splice.c"
+  echo "  -> Installed /opt/auto-dpi/sni_splice ($(ls -lh /opt/auto-dpi/sni_splice | awk '{print $5}'))"
+}
+
 build_zapret() {
-  echo "[1/3] Building zapret (nfqws) natively for ${ARCH}..."
+  echo "[2/4] Building zapret (nfqws) natively for ${ARCH}..."
   apt-get update -qq
   apt-get install -y -qq git build-essential libnetfilter-queue-dev libcap-dev zlib1g-dev
   TMP_DIR="$(mktemp -d)"
@@ -61,5 +70,6 @@ if [[ $EUID -ne 0 ]]; then
 fi
 
 build_zapret
+build_sni_splice
 install_tailscale_cloudflared
 echo "Done!"

@@ -58,9 +58,12 @@ DEFAULT_LAPTOP_MAC = ""
 LAPTOP_FALLBACK_MAC = ""
 
 CORE_SERVICES = [
-    "pihole-FTL", "unbound", "auto-dpi", "zapret-gateway",
-    "pihole-dns-fw", "tailscaled", "cloudflared", "mosquitto", "pi-agent"
+    "pihole-FTL", "unbound", "auto-dpi", "sni-splice", "zapret-gateway",
+    "pihole-dns-fw", "tailscaled", "cloudflared", "mosquitto", "pi-agent",
+    "wg-quick@wg0"
 ]
+
+LAST_SVC_STATE = {}
 
 MAX_MQTT_LOG = 50
 RECENT_MQTT = deque(maxlen=MAX_MQTT_LOG)
@@ -968,16 +971,50 @@ def sync_cloudflare_ddns(force=False):
         return {"status": "error", "message": str(e)}
 
 
+def _send_telegram_alert(text: str):
+    cfg = get_settings()
+    token = cfg.get("telegram_bot_token", "").strip()
+    chat_id = cfg.get("telegram_chat_id", "").strip()
+    if not (token and chat_id):
+        return
+    try:
+        url = f"https://api.telegram.org/bot{token}/sendMessage"
+        body = json.dumps({"chat_id": chat_id, "text": text}).encode("utf-8")
+        req = urllib.request.Request(url, data=body, headers={"Content-Type": "application/json"}, method="POST")
+        urllib.request.urlopen(req, timeout=10)
+    except Exception:
+        pass
+
+
+def check_service_watchdog():
+    for svc in CORE_SERVICES:
+        st = sh(f"systemctl is-active {svc} 2>/dev/null") or "inactive"
+        prev = LAST_SVC_STATE.get(svc)
+        LAST_SVC_STATE[svc] = st
+        if prev == "active" and st != "active":
+            _send_telegram_alert(f"⚠️ Pi-NetSafe Watchdog: service `{svc}` transitioned from active -> {st}!")
+        elif prev and prev != "active" and st == "active":
+            _send_telegram_alert(f"✅ Pi-NetSafe Watchdog: service `{svc}` recovered (active).")
+
+
 def background_monitors():
     time.sleep(2)
     sample_metrics_once()
+    check_service_watchdog()
+    ticks = 0
     while True:
+        time.sleep(60)
+        ticks += 1
         try:
-            sync_cloudflare_ddns(force=False)
+            check_service_watchdog()
         except Exception:
             pass
-        time.sleep(300)
-        sample_metrics_once()
+        if ticks % 5 == 0:
+            try:
+                sample_metrics_once()
+                sync_cloudflare_ddns(force=False)
+            except Exception:
+                pass
 
 
 # =====================================================================
@@ -1357,7 +1394,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Pi-NetSafe Sentinel v2.2</title>
+<title>Pi-NetSafe Sentinel v2.3</title>
 <style>
 :root{
   --bg:#070b14;--bg2:#0e1525;--card:rgba(15,23,42,.82);--border:rgba(148,163,184,.15);
@@ -1427,7 +1464,7 @@ code{background:rgba(15,23,42,.9);padding:1px 5px;border-radius:5px;font-family:
 <body>
 <div class="wrap">
   <header>
-    <div class="brand"><span class="dot" id="hdr-dot"></span> Pi-NetSafe Sentinel <span class="pill">v2.2</span></div>
+    <div class="brand"><span class="dot" id="hdr-dot"></span> Pi-NetSafe Sentinel <span class="pill">v2.3</span></div>
     <div class="pills">
       <span class="pill ok" id="p-svcs">Services: ...</span>
       <span class="pill" id="p-ipv6">IPv6: ...</span>
@@ -1473,7 +1510,7 @@ code{background:rgba(15,23,42,.9);padding:1px 5px;border-radius:5px;font-family:
           <div class="kpi"><div class="lbl">RAM / ZRAM</div><div class="val" id="k-ram">...</div></div>
           <div class="kpi"><div class="lbl">Pi-hole Today</div><div class="val" id="k-pi">...</div></div>
         </div>
-        <div style="font-size:.78rem;color:var(--muted);font-weight:600">9-Service Health Matrix <span style="font-weight:400">(click any service for logs / restart)</span></div>
+        <div style="font-size:.78rem;color:var(--muted);font-weight:600">11-Service Health Matrix <span style="font-weight:400">(click any service for logs / restart)</span></div>
         <div class="svc-grid" id="svc-grid"></div>
         <div class="sparks">
           <div class="spark"><div class="lbl"><span>CPU Temp</span><b id="sp-temp-v">--</b></div><svg id="sp-temp" viewBox="0 0 120 38" preserveAspectRatio="none"></svg></div>

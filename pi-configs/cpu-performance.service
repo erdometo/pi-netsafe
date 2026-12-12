@@ -1,0 +1,11 @@
+[Unit]
+Description=Lock Raspberry Pi CPU scaling governor to performance
+After=multi-user.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh -c 'for g in /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor; do [ -w "$g" ] && echo performance > "$g"; done'
+
+[Install]
+WantedBy=multi-user.target

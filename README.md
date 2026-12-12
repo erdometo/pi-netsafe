@@ -122,6 +122,7 @@ xychart-beta
 | **Tailscale (`wireguard-go` userspace)** | `4.4 Mbps` | `5.1 Mbps` | `9 ms` | `71 ms` |
 | **Kernel WireGuard (`wg0` / `wireguard.ko`)** | **`11.8 Mbps`** | **`6.9 Mbps`** | **`5 ms`** | **`11 ms`** |
 | **Raw Unencrypted TCP (`RTL8153`)** | **`74.9 Mbps`** *(100M cable)* | — | **`1.0 ms`** | **`0.0 ms` jitter** |
+| **Auto-DPI (`9.6 KB` C `splice(2)` Proxy)** | **`30.0 Mbps`** *(+25% vs Python)* | — | **`0.65 s`** Discord | Zero-copy kernel pipe |
 
 ### Resource Footprint on Pi Zero (`475 MB` RAM + `255 MB` ZRAM)
 | Service | RAM (RSS) | Purpose |
@@ -145,12 +146,12 @@ xychart-beta
 
 ---
 
-## 🖥️ Sentinel v2.2 Dashboard Features
+## 🖥️ Sentinel v2.3 Dashboard Features
 
 Sentinel (`pi-configs/agent_server.py`) is a **single-file, zero-dependency Python 3** control plane (`<20 MB` RAM) accessible on LAN or remotely via Cloudflare Zero Trust / Tailscale:
 
 - **🤖 Interactive AI Chatbot (12 Live Tools):** Plug in a **Google Gemini** (`gemini-2.5-flash` / `2.5-pro`), OpenAI, or local Ollama key — or use the built-in zero-key Edge Tool Router. Ask *"Run a health audit"*, *"Wake my PC"*, or *"Is discord.com blocked by DPI?"*.
-- **🩺 9-Service Health Matrix + Live Log Viewer:** Click any service (`pihole-FTL`, `unbound`, `auto-dpi`, `zapret-gateway`, `pihole-dns-fw`, `tailscaled`, `cloudflared`, `mosquitto`, `pi-agent`) to inspect live `journalctl` logs or restart it with one click.
+- **🩺 11-Service Health Matrix + 60s Watchdog + Live Logs:** Monitors `pihole-FTL`, `unbound`, `auto-dpi`, `sni-splice`, `zapret-gateway`, `pihole-dns-fw`, `tailscaled`, `cloudflared`, `mosquitto`, `pi-agent`, and `wg-quick@wg0` — click any service for live `journalctl` logs or 1-click restart, and receive automatic **Telegram alerts** if any service drops or recovers.
 - **🔌 Universal Wake-on-LAN & LAN Registry:** Live Online/Offline status for all pinned & active DHCP/ARP devices, 1-click **Wake** buttons for any LAN machine, and per-device **Auto-DPI / Exempt** firewall toggles.
 - **🔬 Auto-DPI Live Probe & 24h Pi-hole Analytics:** Run live Raw-TLS vs. Zapret-TLS probes on any domain, add/remove domains, and inspect 24h Top Blocked Domains & Top Clients.
 - **📈 Zero-Dependency 24h SVG Sparklines:** Rolling 24-hour SQLite graphs for CPU Temp, RAM %, and Cloudflare IPv4/IPv6 latency.
@@ -263,15 +264,20 @@ The interactive installer lets you choose which modules to install:
 ├── scripts/
 │   ├── build-deps.sh             # Architecture-aware builder (zapret, Tailscale, cloudflared)
 │   └── install.sh                # Modular automated installer for any Raspberry Pi
+├── .github/workflows/ci.yml      # Automated CI (Python, gcc -Werror, bash -n, secret scan)
 ├── pi-configs/
 │   ├── pi-netsafe.conf.example   # Central configuration template (/etc/pi-netsafe.conf)
-│   ├── agent_server.py           # Sentinel v2.2 (AI, MCP, MQTT, WoL, Metrics, DDNS)
-│   ├── auto_dpi.py               # Dynamic Auto-DPI DNS shim + transparent SNI proxy
+│   ├── agent_server.py           # Sentinel v2.3 (AI, MCP, MQTT, Watchdog, WoL, DDNS)
+│   ├── auto_dpi.py               # Dynamic Auto-DPI DNS shim (auto DNS-only with sni_splice)
+│   ├── sni_splice.c              # 9.6 KB zero-copy Linux splice(2) SNI & HTTP proxy
+│   ├── sni-splice.service        # Systemd unit for sni_splice
 │   ├── auto_dpi_config.json      # Auto-DPI config (auto IP detection + optional VPS proxy)
 │   ├── unbound-pi.conf           # Zero-Wait IPv6 Recursive DNSSEC config
 │   ├── pihole-dns-fw.sh          # IPv4/IPv6 DNS firewall + AUTODPI_DNS split
 │   ├── zapret_gateway.sh         # Configurable Zapret nfqws DPI desync wrapper
 │   ├── zapret-gateway.service    # Systemd unit for Zapret gateway
+│   ├── 50-rtl8153-power.rules    # Disable USB autosuspend on RTL8153 & Genesys hub
+│   ├── cpu-performance.service   # Lock CPU governor to performance
 │   └── *.service                 # Hardened systemd unit files
 └── docs/
     ├── ARCHITECTURE_AND_HISTORY.md

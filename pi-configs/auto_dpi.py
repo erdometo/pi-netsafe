@@ -443,11 +443,15 @@ async def main():
     probe_sem = asyncio.Semaphore(4)
     loop = asyncio.get_running_loop()
     await loop.create_datagram_endpoint(DNSShimProtocol, local_addr=DNS_LISTEN)
-    srv443 = await asyncio.start_server(lambda r, w: handle_proxy_client(r, w, True), "0.0.0.0", 443)
-    srv80 = await asyncio.start_server(lambda r, w: handle_proxy_client(r, w, False), "0.0.0.0", 80)
-    print(f"[AUTO-DPI] Ready: DNS {DNS_LISTEN} -> Unbound {UNBOUND_ADDR} | Proxy :80/:443 | {len(blocked_domains)} cached blocked domains", flush=True)
-    async with srv443, srv80:
-        await asyncio.gather(srv443.serve_forever(), srv80.serve_forever())
+    if os.path.exists("/opt/auto-dpi/sni_splice"):
+        print(f"[AUTO-DPI] Ready (DNS-only; sni_splice owns :80/:443): DNS {DNS_LISTEN} | {len(blocked_domains)} cached blocked domains", flush=True)
+        await asyncio.Event().wait()
+    else:
+        srv443 = await asyncio.start_server(lambda r, w: handle_proxy_client(r, w, True), "0.0.0.0", 443)
+        srv80 = await asyncio.start_server(lambda r, w: handle_proxy_client(r, w, False), "0.0.0.0", 80)
+        print(f"[AUTO-DPI] Ready: DNS {DNS_LISTEN} -> Unbound {UNBOUND_ADDR} | Proxy :80/:443 | {len(blocked_domains)} cached blocked domains", flush=True)
+        async with srv443, srv80:
+            await asyncio.gather(srv443.serve_forever(), srv80.serve_forever())
 
 
 if __name__ == "__main__":
