@@ -146,24 +146,26 @@ xychart-beta
 
 ---
 
-## 🖥️ Sentinel v2.3 Dashboard Features
+## 🖥️ Sentinel v3.0 Dashboard Features (`19.8 MB` RAM)
 
-Sentinel (`pi-configs/agent_server.py`) is a **single-file, zero-dependency Python 3** control plane (`<20 MB` RAM) accessible on LAN or remotely via Cloudflare Zero Trust / Tailscale:
+Sentinel (`pi-configs/agent_server.py`) is a **single-file, zero-dependency Python 3** control plane (**`19.8 MB` RSS** measured on a Pi Zero!) with **6 tabs** and **16 live AI/MCP tools**:
 
-- **🤖 Interactive AI Chatbot (12 Live Tools):** Plug in a **Google Gemini** (`gemini-2.5-flash` / `2.5-pro`), OpenAI, or local Ollama key — or use the built-in zero-key Edge Tool Router. Ask *"Run a health audit"*, *"Wake my PC"*, or *"Is discord.com blocked by DPI?"*.
-- **🩺 11-Service Health Matrix + 60s Watchdog + Live Logs:** Monitors `pihole-FTL`, `unbound`, `auto-dpi`, `sni-splice`, `zapret-gateway`, `pihole-dns-fw`, `tailscaled`, `cloudflared`, `mosquitto`, `pi-agent`, and `wg-quick@wg0` — click any service for live `journalctl` logs or 1-click restart, and receive automatic **Telegram alerts** if any service drops or recovers.
-- **🔌 Universal Wake-on-LAN & LAN Registry:** Live Online/Offline status for all pinned & active DHCP/ARP devices, 1-click **Wake** buttons for any LAN machine, and per-device **Auto-DPI / Exempt** firewall toggles.
-- **🔬 Auto-DPI Live Probe & 24h Pi-hole Analytics:** Run live Raw-TLS vs. Zapret-TLS probes on any domain, add/remove domains, and inspect 24h Top Blocked Domains & Top Clients.
-- **📈 Zero-Dependency 24h SVG Sparklines:** Rolling 24-hour SQLite graphs for CPU Temp, RAM %, and Cloudflare IPv4/IPv6 latency.
-- **🌍 Cloudflare IPv6 DDNS Updater:** Automatically keeps a Cloudflare `AAAA` record synced whenever your ISP rotates your dynamic IPv6 prefix.
+- **🤖 Interactive AI Chatbot (16 Tools + Quick Model Switcher):** Supports **Google Gemini** (`gemini-2.5-flash` / `2.5-pro`), OpenAI, or local Ollama — plus a zero-key Edge Tool Router, Clear Chat, and rich Markdown code-block rendering.
+- **🩺 11-Service Health Matrix + 60s Watchdog + Live Logs:** Click any service (`pihole-FTL`, `unbound`, `auto-dpi`, `sni-splice`, `zapret-gateway`, `pihole-dns-fw`, `tailscaled`, `cloudflared`, `mosquitto`, `pi-agent`, `wg-quick@wg0`) for live `journalctl` logs or 1-click restart, with automatic **Telegram alerts** on crash/recovery.
+- **📡 Live DNS Query Stream (`DNS Live` tab):** Real-time searchable Pi-hole query tail (filterable by domain or blocked-only) with 1-click **Block**, **Allow**, and **+Auto-DPI** buttons per row.
+- **🔐 Kernel WireGuard (`wg0`) Peer & SVG QR Manager:** View live connected peers (`↓/↑ MB`), add new peers with automatic IP allocation (`10.66.66.x` / `fd42:42:42::x`), and scan an **inline SVG QR code** straight from the browser (`qrencode`).
+- **🔌 LAN Devices, DHCP Pin/Rename & Universal WoL:** Pin or rename `.local` static DHCP leases right in the UI, toggle per-device **Auto-DPI / Exempt** firewall rules, and wake any LAN PC with 1 click.
+- **🛡️ Intrusion Alerts, 1-Click Backup & Benchmark:** Alerts on **new unknown MAC addresses** joining your Wi-Fi/LAN, downloads a live **`.tar.gz` config & SQLite backup** (`GET /api/backup` or 1-click USB drive save), runs 1-click latency benchmarks, and sends an optional **Daily Health Digest** via Telegram.
+- **🧩 Auto-Detected USB Hub Peripherals:** Automatically displays cards for mounted USB backup drives, **RTL-SDR** dongles (`dump1090` / `rtl_433`), and **IoT / Camera MQTT** feeds whenever connected.
+- **📈 24h SVG Sparklines & Cloudflare IPv6 DDNS:** Zero-dependency rolling 24h SQLite graphs (CPU Temp, RAM %, IPv4/IPv6 ping) and automatic Cloudflare `AAAA` prefix sync.
 
 ---
 
 ## 🔌 Built-in MCP Server (Model Context Protocol)
 
-Sentinel exposes a native **JSON-RPC 2.0 MCP Server** at `http://<PI_IP>:8080/mcp` (and tool discovery at `GET /mcp/tools`) so external AI agents (Antigravity, Claude Desktop, Cursor, or custom scripts) can directly inspect and control your home network:
+Sentinel exposes a native **JSON-RPC 2.0 MCP Server** at `http://<PI_IP>:8080/mcp` (and tool discovery at `GET /mcp/tools`) so external AI agents (Antigravity, Claude Desktop, Cursor, Hermes) can directly inspect and control your home network:
 
-- **12 Exposed MCP Tools:** `get_system_telemetry`, `health_audit`, `lan_devices`, `wake_on_lan`, `auto_dpi`, `pihole_analytics`, `pihole_control`, `mqtt_publish`, `automation_rules`, `remote_access_status`, `network_diagnostics`, and `service_logs`.
+- **16 Exposed MCP Tools:** `get_system_telemetry`, `health_audit`, `lan_devices`, `dhcp_pin`, `wake_on_lan`, `auto_dpi`, `dns_recent_queries`, `pihole_analytics`, `pihole_control`, `wg_peers`, `run_benchmark`, `mqtt_publish`, `automation_rules`, `remote_access_status`, `network_diagnostics`, and `service_logs`.
 - **Quick Test:**
   ```bash
   curl -s -X POST http://<PI_IP>:8080/mcp \

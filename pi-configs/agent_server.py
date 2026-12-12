@@ -5,14 +5,18 @@ Pi-hole Analytics, MQTT Automation Engine & MCP Server.
 Lightweight (<20 MB RAM), zero external pip dependencies, designed for Raspberry Pi Zero (ARMv6).
 """
 
+import io
 import json
 import os
 import re
+import shutil
 import socket
 import sqlite3
 import ssl
 import struct
 import subprocess
+import tarfile
+import tempfile
 import threading
 import time
 import urllib.error
@@ -25,6 +29,7 @@ DB_PATH = "/opt/pi-agent/pi_agent.db"
 MQTT_CREDS_PATH = "/opt/pi-agent/.mqtt_creds"
 NETSAFE_CONF = "/etc/pi-netsafe.conf"
 EXEMPT_LIST_PATH = "/etc/pi-netsafe-exempt.list"
+WG_CONF_PATH = "/etc/wireguard/wg0.conf"
 PIHOLE_TOML = "/etc/pihole/pihole.toml"
 PIHOLE_LEASES = "/etc/pihole/dhcp.leases"
 PIHOLE_FTL_DB = "/etc/pihole/pihole-FTL.db"
@@ -114,6 +119,23 @@ def init_db():
                 ping6_ms REAL
             )
         """)
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS known_macs (
+                mac TEXT PRIMARY KEY,
+                first_seen TEXT,
+                last_seen TEXT,
+                ip TEXT,
+                name TEXT
+            )
+        """)
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS alerts (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                ts TEXT,
+                level TEXT,
+                message TEXT
+            )
+        """)
         defaults = {
             "llm_provider": "gemini",
             "llm_model": "gemini-2.5-flash",
@@ -132,6 +154,10 @@ def init_db():
             "cf_record_name": "",
             "cf_last_ipv6": "",
             "cf_last_status": "Not configured",
+            "wg_endpoint": "",
+            "daily_digest_enabled": "0",
+            "daily_digest_hour": "21",
+            "daily_digest_last_day": "",
         }
         for k, v in defaults.items():
             c.execute("INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)", (k, v))
@@ -971,6 +997,350 @@ def sync_cloudflare_ddns(force=False):
         return {"status": "error", "message": str(e)}
 
 
+def log_alert(level: str, message: str):
+    ts = time.strftime("%Y-%m-%d %H:%M:%S")
+    with DB_LOCK:
+        conn = sqlite3.connect(DB_PATH)
+        conn.execute("INSERT INTO alerts (ts, level, message) VALUES (?, ?, ?)", (ts, level, message))
+        conn.execute("DELETE FROM alerts WHERE id NOT IN (SELECT id FROM alerts ORDER BY id DESC LIMIT 60)")
+        conn.commit()
+        conn.close()
+
+
+def tool_get_alerts(limit=25):
+    with DB_LOCK:
+        conn = sqlite3.connect(DB_PATH)
+        rows = conn.execute("SELECT id, ts, level, message FROM alerts ORDER BY id DESC LIMIT ?", (int(limit),)).fetchall()
+        conn.close()
+    return {"alerts": [{"id": r[0], "ts": r[1], "level": r[2], "message": r[3]} for r in rows]}
+
+
+def tool_dns_recent_queries(limit=60, search="", blocked_only=False, client=""):
+    res = {"queries": []}
+    if not os.path.exists(PIHOLE_FTL_DB):
+        return res
+    try:
+        ip_map = {d["ip"]: d["name"] for d in tool_lan_devices().get("devices", []) if d.get("ip") and d.get("name") != "unknown"}
+        conn = sqlite3.connect(f"file:{PIHOLE_FTL_DB}?mode=ro", uri=True, timeout=5)
+        sql = "SELECT timestamp, client, domain, type, status FROM queries WHERE 1=1"
+        params = []
+        if blocked_only:
+            sql += " AND status IN (1,4,5,6,7,8,9,10,11)"
+        if search:
+            sql += " AND domain LIKE ?"
+            params.append(f"%{search.strip()}%")
+        if client:
+            sql += " AND client = ?"
+            params.append(client.strip())
+        sql += " ORDER BY id DESC LIMIT ?"
+        params.append(max(5, min(int(limit), 150)))
+        type_names = {1: "A", 2: "AAAA", 3: "ANY", 4: "SRV", 5: "SOA", 6: "PTR", 7: "TXT", 8: "NAPTR", 9: "MX", 10: "DS", 11: "RRSIG", 12: "DNSKEY", 13: "NS", 14: "OTHER", 15: "SVCB", 16: "HTTPS"}
+        for ts, cl, dom, qtype, st in conn.execute(sql, params):
+            blk = st in (1, 4, 5, 6, 7, 8, 9, 10, 11)
+            res["queries"].append({
+                "ts": time.strftime("%H:%M:%S", time.localtime(int(ts))),
+                "client": cl,
+                "client_name": ip_map.get(cl, cl),
+                "domain": dom,
+                "type": type_names.get(qtype, str(qtype)),
+                "status": st,
+                "blocked": blk
+            })
+        conn.close()
+    except Exception as e:
+        res["error"] = str(e)
+    return res
+
+
+def tool_dhcp_pin(mac: str, ip: str, name: str):
+    mac = (mac or "").strip().upper()
+    ip = (ip or "").strip()
+    name = re.sub(r"[^a-zA-Z0-9_-]", "", (name or "").strip())
+    if not re.match(r"^([0-9A-F]{2}:){5}[0-9A-F]{2}$", mac):
+        return {"status": "error", "message": f"Invalid MAC: {mac}"}
+    if not re.match(r"^\d+\.\d+\.\d+\.\d+$", ip):
+        return {"status": "error", "message": f"Invalid IP: {ip}"}
+    if not name:
+        return {"status": "error", "message": "Device name is required"}
+    if not os.path.exists(PIHOLE_TOML):
+        return {"status": "error", "message": "pihole.toml not found"}
+    try:
+        shutil.copy2(PIHOLE_TOML, PIHOLE_TOML + ".bak_sentinel")
+        txt = open(PIHOLE_TOML, "r", encoding="utf-8").read()
+        pattern = re.compile(r'(  hosts = \[)(.*?)(\] ### CHANGED, default = \[\])', re.DOTALL)
+        matches = list(pattern.finditer(txt))
+        if len(matches) < 2:
+            return {"status": "error", "message": "Could not locate [dns] and [dhcp] hosts blocks in pihole.toml"}
+
+        # Parse & update [dns] hosts (match 0)
+        dns_items = re.findall(r'"([^"]+)"', matches[0].group(2))
+        dns_items = [x for x in dns_items if not x.startswith(ip + " ") and x.split()[-1].lower() != name.lower()]
+        dns_items.append(f"{ip} {name}")
+        dns_block = matches[0].group(1) + "\n" + ",\n".join(f'    "{x}"' for x in dns_items) + "\n  " + matches[0].group(3)
+
+        # Parse & update [dhcp] hosts (match 1)
+        dhcp_items = re.findall(r'"([^"]+)"', matches[1].group(2))
+        dhcp_items = [x for x in dhcp_items if not x.upper().startswith(mac + ",") and f",{ip}," not in x]
+        dhcp_items.append(f"{mac},{ip},{name},infinite")
+        dhcp_block = matches[1].group(1) + "\n" + ",\n".join(f'    "{x}"' for x in dhcp_items) + "\n  " + matches[1].group(3)
+
+        new_txt = txt[:matches[0].start()] + dns_block + txt[matches[0].end():matches[1].start()] + dhcp_block + txt[matches[1].end():]
+        open(PIHOLE_TOML, "w", encoding="utf-8").write(new_txt)
+        sh("systemctl restart pihole-FTL", timeout=12)
+        log_alert("info", f"Pinned {name} ({mac}) -> {ip}")
+        return {"status": "ok", "mac": mac, "ip": ip, "name": name}
+    except Exception as e:
+        return {"status": "error", "message": str(e)}
+
+
+def tool_wg_peers(action="list", name="", pubkey="", endpoint=""):
+    svc = sh("systemctl is-active wg-quick@wg0 2>/dev/null") or "inactive"
+    srv_pub = sh("wg show wg0 public-key 2>/dev/null") or ""
+    srv_port = sh("wg show wg0 listen-port 2>/dev/null") or "51820"
+    name_map = {}
+    if os.path.exists(WG_CONF_PATH):
+        cur_name = "Peer"
+        for line in open(WG_CONF_PATH, "r", encoding="utf-8"):
+            s = line.strip()
+            if s.startswith("#") and len(s) > 1:
+                cur_name = s[1:].strip()
+            elif s.lower().startswith("publickey"):
+                pk = s.split("=", 1)[1].strip()
+                name_map[pk] = cur_name
+                cur_name = "Peer"
+
+    if action == "add":
+        clean_name = re.sub(r"[^a-zA-Z0-9 _-]", "", (name or "Mobile").strip()) or "Mobile"
+        if not os.path.exists(WG_CONF_PATH):
+            return {"status": "error", "message": "/etc/wireguard/wg0.conf not found"}
+        txt = open(WG_CONF_PATH, "r", encoding="utf-8").read()
+        used = set(int(x) for x in re.findall(r"10\.66\.66\.(\d+)", txt))
+        nxt = 2
+        while nxt in used and nxt < 250:
+            nxt += 1
+        cli_priv = sh("wg genkey", timeout=5)
+        cli_pub = sh(f"printf '%s' '{cli_priv}' | wg pubkey", timeout=5)
+        if not (cli_priv and cli_pub and srv_pub):
+            return {"status": "error", "message": "Failed to generate WireGuard keys"}
+        peer_block = f"\n[Peer]\n# {clean_name}\nPublicKey = {cli_pub}\nAllowedIPs = 10.66.66.{nxt}/32, fd42:42:42::{nxt}/128\n"
+        with open(WG_CONF_PATH, "a", encoding="utf-8") as f:
+            f.write(peer_block)
+        sh("bash -c 'wg syncconf wg0 <(wg-quick strip wg0)' 2>/dev/null || systemctl restart wg-quick@wg0", timeout=8)
+
+        ep = (endpoint or "").strip() or get_settings().get("wg_endpoint", "").strip()
+        if not ep:
+            rec = get_settings().get("cf_record_name", "").strip()
+            if rec:
+                ep = f"{rec}:{srv_port}"
+            else:
+                g6 = sh(f"ip -6 -o addr show dev {_detect_lan_iface()} scope global | awk '{{print $4}}' | cut -d/ -f1 | head -n 1")
+                ep = f"[{g6}]:{srv_port}" if g6 else f"{_detect_local_ip()}:{srv_port}"
+        cli_conf = (
+            f"[Interface]\nPrivateKey = {cli_priv}\nAddress = 10.66.66.{nxt}/32, fd42:42:42::{nxt}/128\n"
+            f"DNS = 10.66.66.1\nMTU = 1412\n\n"
+            f"[Peer]\nPublicKey = {srv_pub}\nEndpoint = {ep}\nAllowedIPs = 0.0.0.0/0, ::/0\nPersistentKeepalive = 25\n"
+        )
+        qr_svg = ""
+        try:
+            proc = subprocess.run(["qrencode", "-t", "SVG", "-o", "-"], input=cli_conf, text=True, capture_output=True, timeout=6)
+            if proc.returncode == 0:
+                qr_svg = proc.stdout
+        except Exception:
+            pass
+        log_alert("info", f"Added WireGuard peer {clean_name} (10.66.66.{nxt})")
+        return {"status": "added", "name": clean_name, "ip": f"10.66.66.{nxt}", "pubkey": cli_pub, "config": cli_conf, "qr_svg": qr_svg}
+
+    if action == "delete" and pubkey:
+        if not os.path.exists(WG_CONF_PATH):
+            return {"status": "error", "message": "wg0.conf not found"}
+        txt = open(WG_CONF_PATH, "r", encoding="utf-8").read()
+        blocks = re.split(r"(?=\[Peer\])", txt)
+        kept = [b for b in blocks if pubkey.strip() not in b]
+        if len(kept) == len(blocks):
+            return {"status": "not_found"}
+        open(WG_CONF_PATH, "w", encoding="utf-8").write("".join(kept))
+        sh("bash -c 'wg syncconf wg0 <(wg-quick strip wg0)' 2>/dev/null || systemctl restart wg-quick@wg0", timeout=8)
+        log_alert("info", f"Removed WireGuard peer {name_map.get(pubkey.strip(), pubkey[:8])}")
+        return {"status": "deleted", "pubkey": pubkey}
+
+    peers = []
+    dump = sh("wg show wg0 dump 2>/dev/null", timeout=4)
+    now = int(time.time())
+    for line in dump.splitlines()[1:]:
+        p = line.split("\t")
+        if len(p) >= 7:
+            pk, ep, allowed, hs, rx, tx = p[0], p[2], p[3], int(p[4] or 0), int(p[5] or 0), int(p[6] or 0)
+            age = (now - hs) if hs > 0 else -1
+            peers.append({
+                "name": name_map.get(pk, pk[:10] + "..."),
+                "pubkey": pk,
+                "endpoint": ep if ep != "(none)" else "-",
+                "allowed_ips": allowed,
+                "handshake_age": age,
+                "online": 0 <= age < 180,
+                "rx_mb": round(rx / 1048576.0, 2),
+                "tx_mb": round(tx / 1048576.0, 2)
+            })
+    return {"service": svc, "server_pubkey": srv_pub, "listen_port": srv_port, "peers": peers}
+
+
+def build_backup_tar_gz() -> bytes:
+    buf = io.BytesIO()
+    files = [
+        PIHOLE_TOML,
+        "/etc/unbound/unbound.conf.d/pi.conf",
+        AUTODPI_CONFIG,
+        AUTODPI_BLOCKED,
+        WG_CONF_PATH,
+        NETSAFE_CONF,
+        EXEMPT_LIST_PATH,
+        "/opt/zapret/autohostlist.txt",
+    ]
+    tmp_db = None
+    try:
+        fd, tmp_db = tempfile.mkstemp(suffix=".db")
+        os.close(fd)
+        with DB_LOCK:
+            src = sqlite3.connect(DB_PATH)
+            dst = sqlite3.connect(tmp_db)
+            src.backup(dst)
+            dst.close()
+            src.close()
+    except Exception:
+        tmp_db = None
+
+    with tarfile.open(fileobj=buf, mode="w:gz") as tar:
+        for f in files:
+            if os.path.exists(f):
+                try:
+                    tar.add(f, arcname=f.lstrip("/"))
+                except Exception:
+                    pass
+        if tmp_db and os.path.exists(tmp_db):
+            tar.add(tmp_db, arcname="opt/pi-agent/pi_agent.db")
+    if tmp_db and os.path.exists(tmp_db):
+        try:
+            os.remove(tmp_db)
+        except Exception:
+            pass
+    return buf.getvalue()
+
+
+def tool_backup_to_usb():
+    mounts = []
+    for base in ("/mnt", "/media"):
+        if os.path.isdir(base):
+            for entry in os.listdir(base):
+                full = os.path.join(base, entry)
+                if os.path.ismount(full):
+                    mounts.append(full)
+    if not mounts:
+        return {"status": "error", "message": "No mounted USB drive found under /mnt or /media"}
+    target_dir = os.path.join(mounts[0], "pi-netsafe-backups")
+    os.makedirs(target_dir, exist_ok=True)
+    fname = f"pi-netsafe-backup-{time.strftime('%Y%m%d-%H%M%S')}.tar.gz"
+    fpath = os.path.join(target_dir, fname)
+    data = build_backup_tar_gz()
+    open(fpath, "wb").write(data)
+    log_alert("info", f"Saved USB backup: {fpath} ({len(data)//1024} KB)")
+    return {"status": "ok", "path": fpath, "size_kb": round(len(data) / 1024.0, 1)}
+
+
+def tool_run_benchmark():
+    p4 = _ping_ms("ping -4 -c 2 -W 2 1.1.1.1")
+    p6 = _ping_ms("ping -6 -c 2 -W 2 2606:4700:4700::1111")
+    d53 = sh("dig @127.0.0.1 cloudflare.com | awk '/Query time:/ {print $4}'", timeout=4)
+    d5336 = sh("dig @127.0.0.1 -p 5336 cloudflare.com | awk '/Query time:/ {print $4}'", timeout=4)
+    splice_svc = sh("systemctl is-active sni-splice 2>/dev/null") or "inactive"
+    sample_metrics_once()
+    return {
+        "cf_ipv4_ms": p4,
+        "cf_ipv6_ms": p6,
+        "pihole_dns_ms": int(d53) if d53.isdigit() else -1,
+        "autodpi_dns_ms": int(d5336) if d5336.isdigit() else -1,
+        "sni_splice": splice_svc,
+        "ts": time.strftime("%H:%M:%S")
+    }
+
+
+def tool_hardware_hub():
+    usb_raw = sh("lsusb 2>/dev/null", timeout=4)
+    usb_devs = [l.strip() for l in usb_raw.splitlines() if l.strip() and "Linux Foundation" not in l]
+    rtl_sdr = any("2838" in l or "RTL2832" in l for l in usb_devs)
+    sdr_procs = sh("pgrep -a 'dump1090|readsb|rtl_433|rtl_tcp' 2>/dev/null", timeout=3)
+    usb_mounts = []
+    for base in ("/mnt", "/media"):
+        if os.path.isdir(base):
+            for entry in os.listdir(base):
+                full = os.path.join(base, entry)
+                if os.path.ismount(full):
+                    df = sh(f"df -h '{full}' | tail -n 1", timeout=3).split()
+                    usb_mounts.append({"path": full, "size": df[1] if len(df) > 4 else "?", "avail": df[3] if len(df) > 4 else "?", "pct": df[4] if len(df) > 4 else "?"})
+    with MQTT_LOCK:
+        cam_events = [e for e in RECENT_MQTT if "cam" in e["topic"].lower() or "motion" in e["topic"].lower() or "rtl" in e["topic"].lower()][:5]
+    return {
+        "usb_devices": usb_devs,
+        "usb_mounts": usb_mounts,
+        "rtl_sdr_detected": rtl_sdr,
+        "rtl_sdr_procs": sdr_procs or "None",
+        "iot_cam_events": cam_events
+    }
+
+
+def check_new_devices():
+    devs = tool_lan_devices().get("devices", [])
+    now = time.strftime("%Y-%m-%d %H:%M:%S")
+    with DB_LOCK:
+        conn = sqlite3.connect(DB_PATH)
+        c = conn.cursor()
+        c.execute("SELECT COUNT(*) FROM known_macs")
+        seeded = c.fetchone()[0] > 0
+        new_found = []
+        for d in devs:
+            mac = d.get("mac", "").upper()
+            if not mac:
+                continue
+            row = c.execute("SELECT mac FROM known_macs WHERE mac=?", (mac,)).fetchone()
+            if not row:
+                c.execute("INSERT INTO known_macs (mac, first_seen, last_seen, ip, name) VALUES (?, ?, ?, ?, ?)",
+                          (mac, now, now, d.get("ip", ""), d.get("name", "unknown")))
+                if seeded:
+                    new_found.append(d)
+            else:
+                c.execute("UPDATE known_macs SET last_seen=?, ip=?, name=? WHERE mac=?",
+                          (now, d.get("ip", ""), d.get("name", "unknown"), mac))
+        conn.commit()
+        conn.close()
+    for d in new_found:
+        msg = f"🆕 New LAN device joined: {d.get('name','unknown')} ({d.get('ip','?')}, {d.get('mac','?')})"
+        log_alert("warn", msg)
+        _send_telegram_alert(msg)
+
+
+def check_daily_digest():
+    cfg = get_settings()
+    if cfg.get("daily_digest_enabled", "0") != "1":
+        return
+    today = time.strftime("%Y-%m-%d")
+    if cfg.get("daily_digest_last_day", "") == today:
+        return
+    target_h = int(cfg.get("daily_digest_hour", "21") or 21)
+    if int(time.strftime("%H")) != target_h:
+        return
+    hl = tool_health_audit()
+    an = tool_pihole_analytics(24)
+    tel = tool_get_system_telemetry()
+    msg = (
+        f"📊 Pi-NetSafe Daily Digest ({today})\n"
+        f"• Services: {hl['healthy_count']}/{hl['total_services']} active ({hl['status']})\n"
+        f"• Pi-hole 24h: {an['total_queries']} queries ({an['block_pct']}% blocked)\n"
+        f"• CPU Temp: {tel['cpu_temp']} | Uptime: {tel['uptime']}\n"
+        f"• IPv6: {hl['ipv6_global']}"
+    )
+    _send_telegram_alert(msg)
+    update_settings({"daily_digest_last_day": today})
+
+
 def _send_telegram_alert(text: str):
     cfg = get_settings()
     token = cfg.get("telegram_bot_token", "").strip()
@@ -992,21 +1362,28 @@ def check_service_watchdog():
         prev = LAST_SVC_STATE.get(svc)
         LAST_SVC_STATE[svc] = st
         if prev == "active" and st != "active":
-            _send_telegram_alert(f"⚠️ Pi-NetSafe Watchdog: service `{svc}` transitioned from active -> {st}!")
+            msg = f"⚠️ Watchdog: service `{svc}` transitioned active -> {st}!"
+            log_alert("bad", msg)
+            _send_telegram_alert(msg)
         elif prev and prev != "active" and st == "active":
-            _send_telegram_alert(f"✅ Pi-NetSafe Watchdog: service `{svc}` recovered (active).")
+            msg = f"✅ Watchdog: service `{svc}` recovered (active)."
+            log_alert("ok", msg)
+            _send_telegram_alert(msg)
 
 
 def background_monitors():
     time.sleep(2)
     sample_metrics_once()
     check_service_watchdog()
+    check_new_devices()
     ticks = 0
     while True:
         time.sleep(60)
         ticks += 1
         try:
             check_service_watchdog()
+            check_new_devices()
+            check_daily_digest()
         except Exception:
             pass
         if ticks % 5 == 0:
@@ -1159,7 +1536,7 @@ TOOLS_SCHEMA = [
         "type": "function",
         "function": {
             "name": "service_logs",
-            "description": "Read recent systemd journalctl logs for any of the 9 core services.",
+            "description": "Read recent systemd journalctl logs for any of the 11 core services.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -1168,6 +1545,63 @@ TOOLS_SCHEMA = [
                 },
                 "required": ["service"]
             }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "dns_recent_queries",
+            "description": "Inspect recent live Pi-hole DNS queries (filterable by domain substring, client IP, or blocked_only).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "limit": {"type": "integer"},
+                    "search": {"type": "string"},
+                    "blocked_only": {"type": "boolean"},
+                    "client": {"type": "string"}
+                }
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "wg_peers",
+            "description": "List WireGuard (wg0) VPN peers, add a new peer (returns client config + SVG QR), or delete a peer by pubkey.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string", "enum": ["list", "add", "delete"]},
+                    "name": {"type": "string"},
+                    "pubkey": {"type": "string"},
+                    "endpoint": {"type": "string"}
+                },
+                "required": ["action"]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "dhcp_pin",
+            "description": "Pin a LAN device MAC address to a static IP and local hostname in Pi-hole DHCP.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "mac": {"type": "string"},
+                    "ip": {"type": "string"},
+                    "name": {"type": "string"}
+                },
+                "required": ["mac", "ip", "name"]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "run_benchmark",
+            "description": "Run a live IPv4/IPv6 WAN ping, Pi-hole :53 DNS, Auto-DPI :5336 DNS, and sni-splice check.",
+            "parameters": {"type": "object", "properties": {}}
         }
     }
 ]
@@ -1198,6 +1632,14 @@ def execute_tool(name: str, args: dict):
         return tool_network_diagnostics(args.get("target", "discord.com"), args.get("mode", "dns"))
     elif name == "service_logs":
         return tool_service_logs(args.get("service", "pi-agent"), args.get("lines", 15))
+    elif name == "dns_recent_queries":
+        return tool_dns_recent_queries(args.get("limit", 40), args.get("search", ""), bool(args.get("blocked_only", False)), args.get("client", ""))
+    elif name == "wg_peers":
+        return tool_wg_peers(args.get("action", "list"), args.get("name", ""), args.get("pubkey", ""), args.get("endpoint", ""))
+    elif name == "dhcp_pin":
+        return tool_dhcp_pin(args.get("mac", ""), args.get("ip", ""), args.get("name", ""))
+    elif name == "run_benchmark":
+        return tool_run_benchmark()
     return {"error": f"Unknown tool: {name}"}
 
 
@@ -1205,9 +1647,9 @@ def execute_tool(name: str, args: dict):
 # AI Agent Loop (Gemini / OpenAI / Groq / Ollama + Edge Tool Router)
 # =====================================================================
 SYSTEM_PROMPT = (
-    "You are Pi-Zero Sentinel v2, an expert AI home-network & infrastructure assistant running on a Raspberry Pi Zero (192.168.1.9) behind Turkcell Superonline fiber (IPv4 CGNAT + native public IPv6). "
-    "You have live tools for: 9-service health audit, hardware telemetry, Pi-hole v6 + Unbound DNSSEC & 24h Top Blocked/Clients analytics, Dynamic Auto-DPI (blocked_domains.json), "
-    "LAN device registry & multi-device Wake-on-LAN (MY-PC RTL8153 00:11:22:33:44:55, Laptop-Lenovo, Workstation-PC, MSI), Tailscale Subnet Router & Exit Node, Cloudflare Tunnel (sentinel.example.com), MQTT rules, and service logs. "
+    "You are Pi-NetSafe Sentinel v3.0, an expert AI home-network & infrastructure assistant running on a Raspberry Pi with IPv4 + native public IPv6. "
+    "You have 16 live tools: 11-service health audit, hardware telemetry, live Pi-hole DNS query stream & 24h analytics, Pi-hole block/unblock, DHCP static IP pinning, "
+    "Dynamic Auto-DPI (probe/add/remove), zero-copy C sni-splice, Kernel WireGuard (wg0) peer & QR manager, LAN device registry & Wake-on-LAN, Tailscale/Cloudflare status, live benchmarks, MQTT automation rules, and journalctl service logs. "
     "Always call tools for live facts rather than guessing. Be concise, technical, and format responses cleanly with Markdown."
 )
 
@@ -1394,7 +1836,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Pi-NetSafe Sentinel v2.3</title>
+<title>Pi-NetSafe Sentinel v3.0</title>
 <style>
 :root{
   --bg:#070b14;--bg2:#0e1525;--card:rgba(15,23,42,.82);--border:rgba(148,163,184,.15);
@@ -1459,51 +1901,65 @@ th{color:var(--muted);font-weight:600;font-size:.73rem;text-transform:uppercase}
 .modal{background:var(--bg2);border:1px solid var(--border);border-radius:14px;padding:18px;width:92%;max-width:460px;display:flex;flex-direction:column;gap:10px}
 .row{display:flex;gap:8px;align-items:center}
 code{background:rgba(15,23,42,.9);padding:1px 5px;border-radius:5px;font-family:ui-monospace,monospace;font-size:.82em;color:#7dd3fc}
+.msg pre{background:#050810;border:1px solid var(--border);border-radius:8px;padding:8px;overflow-x:auto;margin:6px 0;font-size:.76rem}
+.qr-box{background:#fff;padding:10px;border-radius:10px;display:inline-block;margin:4px auto}
+.qr-box svg{width:190px;height:190px;display:block}
+.mini-card{background:rgba(15,23,42,.55);border:1px solid var(--border);border-radius:10px;padding:9px;font-size:.76rem;display:flex;flex-direction:column;gap:4px}
 </style>
 </head>
 <body>
 <div class="wrap">
   <header>
-    <div class="brand"><span class="dot" id="hdr-dot"></span> Pi-NetSafe Sentinel <span class="pill">v2.3</span></div>
+    <div class="brand"><span class="dot" id="hdr-dot"></span> Pi-NetSafe Sentinel <span class="pill">v3.0</span></div>
     <div class="pills">
       <span class="pill ok" id="p-svcs">Services: ...</span>
       <span class="pill" id="p-ipv6">IPv6: ...</span>
       <span class="pill" id="p-llm">AI: Edge</span>
-      <button class="btn sec sm" onclick="openSettings()">Gemini / Settings</button>
+      <a class="btn sec sm" style="text-decoration:none" href="/api/backup">Backup .tar.gz</a>
+      <button class="btn sec sm" onclick="openSettings()">Settings</button>
     </div>
   </header>
 
   <div class="grid">
     <!-- Left: Interactive AI Chatbot -->
     <div class="card">
-      <div class="row" style="justify-content:space-between">
-        <strong>Sentinel AI Assistant</strong>
-        <span style="font-size:.74rem;color:var(--muted)" id="chat-mode">Ready</span>
+      <div class="row" style="justify-content:space-between;flex-wrap:wrap">
+        <strong>Sentinel AI Assistant (16 Tools)</strong>
+        <div class="row">
+          <select id="quick-model" style="width:auto;padding:4px 8px;font-size:.74rem" onchange="switchModel(this.value)">
+            <option value="gemini:gemini-2.5-flash">Gemini 2.5 Flash</option>
+            <option value="gemini:gemini-2.5-pro">Gemini 2.5 Pro</option>
+            <option value="ollama:qwen2.5:7b">Local Ollama</option>
+          </select>
+          <button class="btn sec sm" onclick="clearChat()">Clear</button>
+        </div>
       </div>
       <div class="chat-box" id="chat-box"></div>
       <div class="chips">
         <span class="chip" onclick="ask('Run a full health audit')">Health Audit</span>
+        <span class="chip" onclick="ask('Run a live network benchmark')">Benchmark</span>
+        <span class="chip" onclick="ask('Show all WireGuard peers')">WireGuard</span>
+        <span class="chip" onclick="ask('Show recent blocked DNS queries')">Blocked DNS</span>
         <span class="chip" onclick="ask('Show all LAN devices and online status')">LAN Devices</span>
-        <span class="chip" onclick="ask('Wake MY-PC')">Wake MY-PC</span>
-        <span class="chip" onclick="ask('Show Pi-hole 24h top blocked and top clients')">Top Blocked</span>
-        <span class="chip" onclick="ask('List Auto-DPI bypassed domains')">Auto-DPI List</span>
       </div>
       <div class="chat-in">
-        <input id="chat-input" placeholder="Ask Sentinel anything (e.g. 'wake MSI', 'health audit', 'block ads.example.com')..." onkeydown="if(event.key==='Enter')sendChat()">
+        <input id="chat-input" placeholder="Ask Sentinel anything (e.g. 'wake pc', 'pin device', 'probe discord.com', 'wg peers')..." onkeydown="if(event.key==='Enter')sendChat()">
         <button class="btn" onclick="sendChat()">Send</button>
       </div>
     </div>
 
-    <!-- Right: Tabbed Control Panels -->
+    <!-- Right: 6 Tabbed Control Panels -->
     <div class="card">
       <div class="tabs">
-        <button class="tab active" onclick="switchTab('overview',this)">Overview & Health</button>
-        <button class="tab" onclick="switchTab('devices',this)">LAN Devices & WoL</button>
-        <button class="tab" onclick="switchTab('autodpi',this)">Auto-DPI & Analytics</button>
-        <button class="tab" onclick="switchTab('mqtt',this)">MQTT & Rules</button>
+        <button class="tab active" onclick="switchTab('overview',this)">Overview</button>
+        <button class="tab" onclick="switchTab('dns',this);loadDnsLive()">DNS Live</button>
+        <button class="tab" onclick="switchTab('wg',this);loadWg()">WireGuard</button>
+        <button class="tab" onclick="switchTab('devices',this)">LAN & WoL</button>
+        <button class="tab" onclick="switchTab('autodpi',this)">Auto-DPI</button>
+        <button class="tab" onclick="switchTab('mqtt',this)">MQTT</button>
       </div>
 
-      <!-- Tab 1: Overview -->
+      <!-- Tab 1: Overview & Hardware Hub -->
       <div class="pane active" id="pane-overview">
         <div class="kpis">
           <div class="kpi"><div class="lbl">CPU / Temp</div><div class="val" id="k-cpu">...</div></div>
@@ -1517,21 +1973,57 @@ code{background:rgba(15,23,42,.9);padding:1px 5px;border-radius:5px;font-family:
           <div class="spark"><div class="lbl"><span>RAM Used</span><b id="sp-ram-v">--</b></div><svg id="sp-ram" viewBox="0 0 120 38" preserveAspectRatio="none"></svg></div>
           <div class="spark"><div class="lbl"><span>CF Ping v4/v6</span><b id="sp-ping-v">--</b></div><svg id="sp-ping" viewBox="0 0 120 38" preserveAspectRatio="none"></svg></div>
         </div>
-        <div id="anomalies-box" style="font-size:.78rem;color:var(--warn)"></div>
-        <div class="row" style="justify-content:space-between;margin-top:2px;flex-wrap:wrap">
-          <span style="font-size:.76rem;color:var(--muted)" id="remote-summary">Tailscale & Cloudflare: loading...</span>
-          <div class="row">
+        <div id="anomalies-box" style="font-size:.76rem;color:var(--warn)"></div>
+        <div id="bench-box" style="font-size:.76rem;color:var(--accent)"></div>
+        <div class="row" style="justify-content:space-between;flex-wrap:wrap">
+          <span style="font-size:.74rem;color:var(--muted)" id="remote-summary">Tailscale & Cloudflare: loading...</span>
+          <div class="row" style="flex-wrap:wrap">
+            <button class="btn sec sm" onclick="runBench()">Benchmark</button>
             <button class="btn sec sm" onclick="syncDdns()">Sync DDNS</button>
+            <button class="btn sec sm" onclick="usbBackup()">USB Backup</button>
             <button class="btn sec sm" onclick="refreshAll()">Refresh</button>
           </div>
         </div>
+        <div class="mini-card" id="hw-box" style="display:none"></div>
+        <div class="mini-card" id="alerts-box"><span style="color:var(--muted)">Security & Watchdog Alerts: none yet</span></div>
       </div>
 
-      <!-- Tab 2: LAN Devices & WoL -->
+      <!-- Tab 2: Live DNS Query Stream -->
+      <div class="pane" id="pane-dns">
+        <div class="row" style="flex-wrap:wrap">
+          <input id="dns-q" placeholder="Filter domain (e.g. google, roblox)..." style="flex:1;min-width:140px" onkeydown="if(event.key==='Enter')loadDnsLive()">
+          <label style="font-size:.76rem;color:var(--muted);display:flex;align-items:center;gap:4px;white-space:nowrap"><input id="dns-blk" type="checkbox" style="width:auto" onchange="loadDnsLive()"> Blocked</label>
+          <button class="btn sm" onclick="loadDnsLive()">Refresh</button>
+        </div>
+        <div style="max-height:450px;overflow-y:auto">
+          <table>
+            <thead><tr><th>Time</th><th>Client</th><th>Domain</th><th>Actions</th></tr></thead>
+            <tbody id="dns-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <!-- Tab 3: WireGuard Peer & QR Manager -->
+      <div class="pane" id="pane-wg">
+        <div class="row" style="flex-wrap:wrap">
+          <input id="wg-name" placeholder="New peer name (e.g. Phone, Tablet)" style="flex:1;min-width:130px">
+          <input id="wg-ep" placeholder="Endpoint (blank = auto IPv6/DDNS)" style="flex:1;min-width:140px">
+          <button class="btn sm" onclick="addWgPeer()">+ Add & QR</button>
+        </div>
+        <div id="wg-info" style="font-size:.75rem;color:var(--muted)"></div>
+        <div style="max-height:360px;overflow-y:auto">
+          <table>
+            <thead><tr><th>Peer</th><th>IP</th><th>Status</th><th>Traffic</th><th></th></tr></thead>
+            <tbody id="wg-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <!-- Tab 4: LAN Devices, DHCP Pin & WoL -->
       <div class="pane" id="pane-devices">
         <div style="max-height:460px;overflow-y:auto">
           <table>
-            <thead><tr><th>Device</th><th>IP</th><th>Status</th><th>Auto-DPI</th><th>WoL</th></tr></thead>
+            <thead><tr><th>Device</th><th>IP</th><th>St</th><th>Auto-DPI</th><th>Actions</th></tr></thead>
             <tbody id="dev-tbody"></tbody>
           </table>
         </div>
@@ -1616,12 +2108,44 @@ code{background:rgba(15,23,42,.9);padding:1px 5px;border-radius:5px;font-family:
     <input id="s-cf-rec" placeholder="Record Name (e.g. home.example.com)">
     <div id="s-cf-st" style="font-size:.74rem;color:var(--muted)"></div>
     <hr style="border:none;border-top:1px solid var(--border);margin:4px 0">
-    <strong style="font-size:.86rem">Telegram Bot (Optional Remote Chat)</strong>
+    <strong style="font-size:.86rem">Telegram Bot & Daily Digest</strong>
     <input id="s-tg-token" type="password" placeholder="Telegram Bot Token">
     <input id="s-tg-chat" placeholder="Allowed Telegram Chat ID">
+    <div class="row">
+      <label style="font-size:.76rem;color:var(--muted);display:flex;align-items:center;gap:6px"><input id="s-dig-en" type="checkbox" style="width:auto"> Daily Digest @ Hour</label>
+      <input id="s-dig-hr" type="number" min="0" max="23" placeholder="21" style="max-width:75px">
+    </div>
+    <input id="s-wg-ep" placeholder="WireGuard Default Endpoint (e.g. home.example.com:51820)">
     <div class="row" style="justify-content:flex-end;margin-top:6px">
       <button class="btn sec" onclick="closeSettings()">Cancel</button>
       <button class="btn" onclick="saveSettings()">Save</button>
+    </div>
+  </div>
+</div>
+
+<!-- WireGuard QR Modal -->
+<div class="modal-bg" id="qr-modal">
+  <div class="modal" style="max-width:500px;text-align:center">
+    <strong id="qr-title">WireGuard Peer Created</strong>
+    <div class="qr-box" id="qr-svg"></div>
+    <pre class="logbox" id="qr-conf" style="text-align:left;max-height:170px"></pre>
+    <div class="row" style="justify-content:flex-end">
+      <button class="btn sec sm" onclick="navigator.clipboard?.writeText(document.getElementById('qr-conf').textContent)">Copy Config</button>
+      <button class="btn sm" onclick="document.getElementById('qr-modal').classList.remove('open')">Done</button>
+    </div>
+  </div>
+</div>
+
+<!-- DHCP Pin Modal -->
+<div class="modal-bg" id="pin-modal">
+  <div class="modal">
+    <strong>Pin / Rename LAN Device</strong>
+    <input id="pin-mac" readonly style="opacity:.7">
+    <input id="pin-ip" placeholder="Static IP (e.g. 192.168.1.46)">
+    <input id="pin-name" placeholder="Hostname (e.g. My-Phone)">
+    <div class="row" style="justify-content:flex-end">
+      <button class="btn sec sm" onclick="document.getElementById('pin-modal').classList.remove('open')">Cancel</button>
+      <button class="btn sm" onclick="savePin()">Save & Reload DHCP</button>
     </div>
   </div>
 </div>
@@ -1644,7 +2168,85 @@ code{background:rgba(15,23,42,.9);padding:1px 5px;border-radius:5px;font-family:
 
 <script>
 function esc(s){return String(s).replace(/[&<>]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]))}
-function fmtMd(s){return esc(s).replace(/\*\*(.+?)\*\*/g,'<b>$1</b>').replace(/`([^`]+)`/g,'<code>$1</code>')}
+function fmtMd(s){
+  let h=esc(s);
+  h=h.replace(/```([\s\S]*?)```/g,'<pre>$1</pre>');
+  h=h.replace(/\*\*(.+?)\*\*/g,'<b>$1</b>');
+  h=h.replace(/`([^`]+)`/g,'<code>$1</code>');
+  return h;
+}
+async function clearChat(){
+  await fetch('/api/chat/clear',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});
+  document.getElementById('chat-box').innerHTML='';
+  addMsg('bot','Chat cleared. Ready for your next command!');
+}
+async function switchModel(val){
+  const [prov,mod]=val.split(':');
+  const body=prov==='ollama'?{llm_provider:'ollama',ollama_model:mod}:{llm_provider:prov,llm_model:mod};
+  await fetch('/api/config',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+  document.getElementById('p-llm').textContent='AI: '+mod;
+}
+async function loadDnsLive(){
+  const q=document.getElementById('dns-q').value.trim();
+  const blk=document.getElementById('dns-blk').checked?'1':'0';
+  const d=await fetch(`/api/dns/recent?limit=60&q=${encodeURIComponent(q)}&blocked=${blk}`).then(r=>r.json());
+  document.getElementById('dns-tbody').innerHTML=(d.queries||[]).map(x=>`<tr><td style="color:var(--muted)">${esc(x.ts)}</td><td><b>${esc(x.client_name)}</b></td><td><code style="color:${x.blocked?'var(--bad)':'#7dd3fc'}">${esc(x.domain)}</code></td><td class="row" style="gap:4px"><button class="btn sec sm" onclick="piAct('${x.blocked?'unblock':'block'}','${esc(x.domain)}')">${x.blocked?'Allow':'Block'}</button><button class="btn sec sm" onclick="quickDpiAdd('${esc(x.domain)}')">+DPI</button></td></tr>`).join('')||'<tr><td colspan="4" style="color:var(--muted)">No matching queries</td></tr>';
+}
+async function piAct(action,domain){
+  await fetch('/api/pihole',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action,domain})});
+  addMsg('bot',`Pi-hole **${action}**: \`${domain}\``,['pihole_control']);
+  loadDnsLive();
+}
+async function quickDpiAdd(domain){
+  await fetch('/api/autodpi',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:'add',domain})});
+  addMsg('bot',`Added \`${domain}\` to **Auto-DPI**`,['auto_dpi']);
+}
+async function loadWg(){
+  const d=await fetch('/api/wg').then(r=>r.json());
+  document.getElementById('wg-info').textContent=`wg0: ${d.service} | Port: UDP ${d.listen_port} | Server PubKey: ${(d.server_pubkey||'').slice(0,18)}...`;
+  document.getElementById('wg-tbody').innerHTML=(d.peers||[]).map(p=>`<tr><td><b>${esc(p.name)}</b></td><td><code>${esc((p.allowed_ips||'').split(',')[0])}</code></td><td><span class="sdot ${p.online?'on':'off'}"></span> ${p.online?'Active':'Idle'}</td><td style="font-size:.74rem">↓${p.rx_mb}M ↑${p.tx_mb}M</td><td><button class="btn sec sm" style="color:var(--bad)" onclick="delWgPeer('${esc(p.pubkey)}')">×</button></td></tr>`).join('')||'<tr><td colspan="5" style="color:var(--muted)">No peers</td></tr>';
+}
+async function addWgPeer(){
+  const name=document.getElementById('wg-name').value.trim(); if(!name)return;
+  const endpoint=document.getElementById('wg-ep').value.trim();
+  const d=await fetch('/api/wg',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:'add',name,endpoint})}).then(r=>r.json());
+  if(d.status==='added'){
+    document.getElementById('wg-name').value='';
+    document.getElementById('qr-title').textContent=`WireGuard Peer: ${d.name} (${d.ip})`;
+    document.getElementById('qr-svg').innerHTML=d.qr_svg||'<span style="color:#000">QR unavailable</span>';
+    document.getElementById('qr-conf').textContent=d.config||'';
+    document.getElementById('qr-modal').classList.add('open');
+    loadWg();
+  }else{addMsg('bot','WireGuard error: '+(d.message||d.status));}
+}
+async function delWgPeer(pubkey){
+  if(!confirm('Remove this WireGuard peer?'))return;
+  await fetch('/api/wg',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:'delete',pubkey})});
+  loadWg();
+}
+function openPin(mac,ip,name){
+  document.getElementById('pin-mac').value=mac;
+  document.getElementById('pin-ip').value=ip;
+  document.getElementById('pin-name').value=name==='unknown'?'':name;
+  document.getElementById('pin-modal').classList.add('open');
+}
+async function savePin(){
+  const body={mac:document.getElementById('pin-mac').value,ip:document.getElementById('pin-ip').value.trim(),name:document.getElementById('pin-name').value.trim()};
+  const d=await fetch('/api/devices/pin',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)}).then(r=>r.json());
+  document.getElementById('pin-modal').classList.remove('open');
+  addMsg('bot',d.status==='ok'?`Pinned **${d.name}** (\`${d.mac}\`) -> \`${d.ip}\``:`Pin error: ${d.message}`,['dhcp_pin']);
+  refreshAll();
+}
+async function runBench(){
+  const el=document.getElementById('bench-box'); el.textContent='Running benchmark...';
+  const b=await fetch('/api/benchmark',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'}).then(r=>r.json());
+  el.textContent=`⚡ Benchmark (${b.ts}): CF v4=${b.cf_ipv4_ms}ms | v6=${b.cf_ipv6_ms}ms | Pi-hole=${b.pihole_dns_ms}ms | Auto-DPI=${b.autodpi_dns_ms}ms | sni-splice=${b.sni_splice}`;
+  refreshAll();
+}
+async function usbBackup(){
+  const d=await fetch('/api/backup/usb',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'}).then(r=>r.json());
+  addMsg('bot',d.status==='ok'?`USB Backup saved: \`${d.path}\` (${d.size_kb} KB)`:`USB Backup: ${d.message}`,['backup']);
+}
 function addMsg(role,text,tools=[]){
   const box=document.getElementById('chat-box');
   const d=document.createElement('div');
@@ -1668,12 +2270,12 @@ async function sendChat(){
   const inp=document.getElementById('chat-input');
   const msg=inp.value.trim(); if(!msg)return;
   inp.value=''; addMsg('user',msg);
-  document.getElementById('chat-mode').textContent='Thinking...';
+  document.getElementById('p-llm').textContent='AI: Thinking...';
   try{
     const r=await fetch('/api/chat',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({message:msg})});
     const d=await r.json();
     addMsg('bot',d.reply||'Done.',d.tools_used||[]);
-    document.getElementById('chat-mode').textContent=d.mode||'Edge';
+    document.getElementById('p-llm').textContent='AI: '+(d.mode||'Edge');
   }catch(e){addMsg('bot','Error: '+e);}
 }
 async function wakeDevice(target,name){
@@ -1770,13 +2372,15 @@ function drawSpark(svgId,vals,color){
   svg.innerHTML=`<polyline fill="none" stroke="${color}" stroke-width="2" points="${pts}"/>`;
 }
 async function refreshAll(){
-  const [st,hl,dv,rm,ex,mt]=await Promise.all([
+  const [st,hl,dv,rm,ex,mt,al,hw]=await Promise.all([
     fetch('/api/status').then(r=>r.json()),
     fetch('/api/health').then(r=>r.json()),
     fetch('/api/devices').then(r=>r.json()),
     fetch('/api/remote').then(r=>r.json()),
     fetch('/api/exemptions').then(r=>r.json()),
-    fetch('/api/metrics').then(r=>r.json())
+    fetch('/api/metrics').then(r=>r.json()),
+    fetch('/api/alerts').then(r=>r.json()),
+    fetch('/api/hardware').then(r=>r.json())
   ]);
   const t=st.telemetry||{}, m=t.memory||{}, p=st.pihole||{};
   document.getElementById('k-cpu').textContent=`${t.arm_clock||'?'} / ${t.cpu_temp||'?'}`;
@@ -1787,7 +2391,15 @@ async function refreshAll(){
   document.getElementById('p-ipv6').textContent=`IPv6: ${hl.ipv6_global&&hl.ipv6_global!=='None'?'Active':'Off'}`;
   document.getElementById('svc-grid').innerHTML=Object.entries(hl.services||{}).map(([k,v])=>`<div class="svc" onclick="openSvc('${esc(k)}')"><span>${esc(k)}</span><span class="sdot ${v==='active'?'on':'off'}"></span></div>`).join('');
   document.getElementById('anomalies-box').innerHTML=(hl.anomalies||[]).length?'⚠ '+hl.anomalies.map(esc).join(' • '):'✓ All systems nominal';
-  document.getElementById('remote-summary').textContent=`Tailscale: ${rm.tailscale?.ip||'?'} (Exit Node) | Cloudflare: ${rm.cloudflared?.connections||'?'}`;
+  document.getElementById('remote-summary').textContent=`Tailscale: ${rm.tailscale?.ip||'?'} | CF: ${rm.cloudflared?.connections||'?'}`;
+  const hwBox=document.getElementById('hw-box');
+  const hwLines=[];
+  if((hw.usb_mounts||[]).length) hwLines.push('💾 USB Storage: '+hw.usb_mounts.map(u=>`${u.path} (${u.avail} free / ${u.size})`).join(', '));
+  if(hw.rtl_sdr_detected) hwLines.push(`📡 RTL-SDR Detected (${hw.rtl_sdr_procs})`);
+  if((hw.iot_cam_events||[]).length) hwLines.push('📷 IoT/Cam MQTT: '+hw.iot_cam_events[0].topic+' = '+hw.iot_cam_events[0].payload);
+  if(hwLines.length){hwBox.style.display='flex';hwBox.innerHTML='<b>USB Hub & Peripherals</b>'+hwLines.map(x=>`<div>${esc(x)}</div>`).join('');}else{hwBox.style.display='none';}
+  const als=al.alerts||[];
+  document.getElementById('alerts-box').innerHTML=als.length?'<b>Recent Alerts</b>'+als.slice(0,4).map(a=>`<div>[${esc(a.ts.slice(11))}] ${esc(a.message)}</div>`).join(''):'<span style="color:var(--muted)">Watchdog & Intrusion Alerts: all clear</span>';
   const pts=mt.points||[];
   if(pts.length){
     const last=pts[pts.length-1];
@@ -1801,7 +2413,7 @@ async function refreshAll(){
   const exSet=new Set(ex.exempt_ips||[]);
   document.getElementById('dev-tbody').innerHTML=(dv.devices||[]).map(d=>{
     const isEx=exSet.has(d.ip);
-    return `<tr><td><b>${esc(d.name)}</b>${d.pinned?' 📌':''}</td><td><code>${esc(d.ip)}</code></td><td><span class="sdot ${d.online?'on':'off'}"></span> ${d.online?'On':'Off'}</td><td>${d.ip?`<button class="btn sec sm" style="border-color:${isEx?'var(--ok)':'var(--border)'};color:${isEx?'var(--ok)':'var(--muted)'}" onclick="toggleExempt('${esc(d.ip)}',${!isEx})">${isEx?'Exempt':'Auto-DPI'}</button>`:'-'}</td><td>${d.wol_capable?`<button class="btn sm" onclick="wakeDevice('${esc(d.mac)}','${esc(d.name)}')">Wake</button>`:'-'}</td></tr>`;
+    return `<tr><td><b>${esc(d.name)}</b>${d.pinned?' 📌':''}</td><td><code>${esc(d.ip)}</code></td><td><span class="sdot ${d.online?'on':'off'}"></span></td><td>${d.ip?`<button class="btn sec sm" style="border-color:${isEx?'var(--ok)':'var(--border)'};color:${isEx?'var(--ok)':'var(--muted)'}" onclick="toggleExempt('${esc(d.ip)}',${!isEx})">${isEx?'Exempt':'Auto-DPI'}</button>`:'-'}</td><td class="row" style="gap:4px">${d.mac?`<button class="btn sec sm" onclick="openPin('${esc(d.mac)}','${esc(d.ip)}','${esc(d.name)}')">Pin</button>`:''}${d.wol_capable?`<button class="btn sm" onclick="wakeDevice('${esc(d.mac)}','${esc(d.name)}')">Wake</button>`:''}</td></tr>`;
   }).join('');
   const aut=st.automation||{};
   document.getElementById('rules-list').innerHTML=(aut.rules||[]).map(r=>`<div class="svc"><span><b>${esc(r.name)}</b> (<code>${esc(r.topic_filter)}</code> → ${esc(r.action_type)}: <code>${esc(r.action_target)}</code>)</span><span class="row" style="gap:6px"><span>${r.triggered_count}x</span><button class="btn sec sm" style="color:var(--bad)" onclick="delRule(${r.id})">×</button></span></div>`).join('');
@@ -1825,6 +2437,9 @@ async function openSettings(){
   document.getElementById('s-cf-st').textContent='DDNS Status: '+(s.cf_last_status||'Not configured');
   document.getElementById('s-tg-token').value=s.telegram_bot_token||'';
   document.getElementById('s-tg-chat').value=s.telegram_chat_id||'';
+  document.getElementById('s-dig-en').checked=(s.daily_digest_enabled==='1');
+  document.getElementById('s-dig-hr').value=s.daily_digest_hour||'21';
+  document.getElementById('s-wg-ep').value=s.wg_endpoint||'';
   document.getElementById('settings-modal').classList.add('open');
 }
 function closeSettings(){document.getElementById('settings-modal').classList.remove('open');}
@@ -1842,7 +2457,10 @@ async function saveSettings(){
     cf_zone_id:document.getElementById('s-cf-zone').value.trim(),
     cf_record_name:document.getElementById('s-cf-rec').value.trim(),
     telegram_bot_token:document.getElementById('s-tg-token').value.trim(),
-    telegram_chat_id:document.getElementById('s-tg-chat').value.trim()
+    telegram_chat_id:document.getElementById('s-tg-chat').value.trim(),
+    daily_digest_enabled:document.getElementById('s-dig-en').checked?'1':'0',
+    daily_digest_hour:document.getElementById('s-dig-hr').value.trim()||'21',
+    wg_endpoint:document.getElementById('s-wg-ep').value.trim()
   };
   await fetch('/api/config',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
   closeSettings();
@@ -1915,6 +2533,28 @@ class AgentHTTPHandler(BaseHTTPRequestHandler):
             self._send_json(tool_autodpi_exemptions("list"))
         elif self.path == "/api/metrics":
             self._send_json(tool_get_metrics())
+        elif self.path == "/api/wg":
+            self._send_json(tool_wg_peers("list"))
+        elif self.path == "/api/alerts":
+            self._send_json(tool_get_alerts(25))
+        elif self.path == "/api/hardware":
+            self._send_json(tool_hardware_hub())
+        elif self.path == "/api/backup":
+            blob = build_backup_tar_gz()
+            fname = f"pi-netsafe-backup-{time.strftime('%Y%m%d-%H%M')}.tar.gz"
+            self.send_response(200)
+            self.send_header("Content-Type", "application/gzip")
+            self.send_header("Content-Disposition", f'attachment; filename="{fname}"')
+            self.send_header("Content-Length", str(len(blob)))
+            self.end_headers()
+            self.wfile.write(blob)
+        elif self.path.startswith("/api/dns/recent"):
+            qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+            limit = int((qs.get("limit") or ["60"])[0])
+            search = (qs.get("q") or [""])[0]
+            blk = (qs.get("blocked") or ["0"])[0] == "1"
+            client = (qs.get("client") or [""])[0]
+            self._send_json(tool_dns_recent_queries(limit, search, blk, client))
         elif self.path.startswith("/api/service"):
             qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
             svc = (qs.get("name") or ["pi-agent"])[0]
@@ -1949,10 +2589,27 @@ class AgentHTTPHandler(BaseHTTPRequestHandler):
 
         if self.path == "/api/chat":
             self._send_json(run_agent_chat(body.get("message", "status")))
+        elif self.path == "/api/chat/clear":
+            with DB_LOCK:
+                conn = sqlite3.connect(DB_PATH)
+                conn.execute("DELETE FROM chat_history")
+                conn.commit()
+                conn.close()
+            self._send_json({"status": "cleared"})
         elif self.path == "/api/wol":
             self._send_json(send_wol_packet(body.get("target") or body.get("mac") or ""))
         elif self.path == "/api/autodpi":
             self._send_json(tool_auto_dpi(body.get("action", "status"), body.get("domain", "")))
+        elif self.path == "/api/pihole":
+            self._send_json(tool_pihole_control(body.get("action", "status"), body.get("domain", "")))
+        elif self.path == "/api/wg":
+            self._send_json(tool_wg_peers(body.get("action", "list"), body.get("name", ""), body.get("pubkey", ""), body.get("endpoint", "")))
+        elif self.path == "/api/devices/pin":
+            self._send_json(tool_dhcp_pin(body.get("mac", ""), body.get("ip", ""), body.get("name", "")))
+        elif self.path == "/api/backup/usb":
+            self._send_json(tool_backup_to_usb())
+        elif self.path == "/api/benchmark":
+            self._send_json(tool_run_benchmark())
         elif self.path == "/api/service":
             self._send_json(tool_service_restart(body.get("service", "")))
         elif self.path == "/api/exemptions":
@@ -1977,7 +2634,7 @@ class AgentHTTPHandler(BaseHTTPRequestHandler):
                     "result": {
                         "protocolVersion": "2025-06-18",
                         "capabilities": {"tools": {}},
-                        "serverInfo": {"name": "pi-zero-sentinel", "version": "2026.12.0"}
+                        "serverInfo": {"name": "pi-netsafe-sentinel", "version": "3.0.0"}
                     }
                 })
             elif method == "tools/list":
@@ -2001,5 +2658,5 @@ if __name__ == "__main__":
     threading.Thread(target=telegram_poller, daemon=True).start()
     threading.Thread(target=background_monitors, daemon=True).start()
     server = ThreadingHTTPServer(("0.0.0.0", PORT), AgentHTTPHandler)
-    print(f"Pi-Zero Sentinel v2.1 (2026.12) listening on 0.0.0.0:{PORT}")
+    print(f"Pi-NetSafe Sentinel v3.0 (16 MCP Tools) listening on 0.0.0.0:{PORT}")
     server.serve_forever()
