@@ -680,15 +680,21 @@ def tool_pihole_analytics(hours=24):
 
 
 def tool_health_audit():
-    services = {}
-    for svc in CORE_SERVICES:
-        services[svc] = sh(f"systemctl is-active {svc} 2>/dev/null") or "inactive"
+    raw_states = sh("systemctl is-active " + " ".join(CORE_SERVICES) + " 2>/dev/null").splitlines()
+    services = {
+        svc: (raw_states[i].strip() if i < len(raw_states) and raw_states[i].strip() else "inactive")
+        for i, svc in enumerate(CORE_SERVICES)
+    }
     healthy_count = sum(1 for v in services.values() if v == "active")
 
     # IPv6 & link speed (auto-detected LAN interface)
     iface = _detect_lan_iface()
+    eth_speed = ""
+    try:
+        eth_speed = open(f"/sys/class/net/{iface}/speed").read().strip()
+    except Exception:
+        pass
     ipv6_addr = sh(f"ip -6 -o addr show dev {iface} scope global | awk '{{print $4}}' | head -n 1")
-    eth_speed = sh(f"cat /sys/class/net/{iface}/speed 2>/dev/null")
     usb_speed = sh("lsusb -t 2>/dev/null | grep -E 'dm9601|r8152|cdc_ether' | head -n 1")
 
     tel = tool_get_system_telemetry()
@@ -717,36 +723,90 @@ def tool_health_audit():
 
 
 def tool_get_system_telemetry():
-    temp = sh("vcgencmd measure_temp 2>/dev/null || cat /sys/class/thermal/thermal_zone0/temp")
-    if temp.isdigit():
-        temp = f"{int(temp)/1000:.1f}'C"
-    elif "temp=" in temp:
-        temp = temp.replace("temp=", "")
-    arm_clk = sh("vcgencmd measure_clock arm 2>/dev/null")
-    if "=" in arm_clk:
-        try:
-            arm_clk = f"{int(arm_clk.split('=')[1]) // 1_000_000} MHz"
-        except Exception:
-            pass
-    volts = sh("vcgencmd measure_volts core 2>/dev/null").replace("volt=", "")
-    throttled = sh("vcgencmd get_throttled 2>/dev/null").replace("throttled=", "")
-    mem_raw = sh("free -m")
+    # Fast native /proc & /sys reads (zero subprocesses)
+    temp = "N/A"
+    try:
+        temp = f"{int(open('/sys/class/thermal/thermal_zone0/temp').read().strip())/1000:.1f}'C"
+    except Exception:
+        pass
+    arm_clk = "N/A"
+    try:
+        arm_clk = f"{int(open('/sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq').read().strip()) // 1000} MHz"
+    except Exception:
+        pass
     mem_info = {}
-    for line in mem_raw.splitlines():
-        if line.startswith("Mem:"):
-            p = line.split()
-            mem_info = {"total_mb": int(p[1]), "used_mb": int(p[2]), "free_mb": int(p[3]), "available_mb": int(p[6])}
-        elif line.startswith("Swap:"):
-            p = line.split()
-            mem_info["swap_total_mb"] = int(p[1])
-            mem_info["swap_used_mb"] = int(p[2])
-    df_raw = sh("df -h / | tail -n 1").split()
-    disk = {"size": df_raw[1], "used": df_raw[2], "avail": df_raw[3], "percent": df_raw[4]} if len(df_raw) >= 5 else {}
-    uptime = sh("uptime -p")
-    load = sh("cat /proc/loadavg").split()[:3]
-    cc = sh("sysctl -n net.ipv4.tcp_congestion_control")
-    zapret = sh("systemctl is-active zapret-gateway 2>/dev/null || echo inactive")
-    ipv6 = sh(f"ip -6 -o addr show dev {_detect_lan_iface()} scope global | awk '{{print $4}}' | head -n 1")
+    try:
+        mi = {}
+        with open("/proc/meminfo") as f:
+            for line in f:
+                k, v = line.split(":", 1)
+                mi[k] = int(v.strip().split()[0]) // 1024
+        total = mi.get("MemTotal", 0)
+        free = mi.get("MemFree", 0)
+        avail = mi.get("MemAvailable", free)
+        mem_info = {
+            "total_mb": total,
+            "used_mb": max(0, total - avail),
+            "free_mb": free,
+            "available_mb": avail,
+            "swap_total_mb": mi.get("SwapTotal", 0),
+            "swap_used_mb": max(0, mi.get("SwapTotal", 0) - mi.get("SwapFree", 0)),
+        }
+    except Exception:
+        pass
+    disk = {}
+    try:
+        st = os.statvfs("/")
+        tot_b = st.f_blocks * st.f_frsize
+        free_b = st.f_bavail * st.f_frsize
+        used_b = tot_b - (st.f_bfree * st.f_frsize)
+        pct = int(round((used_b / tot_b) * 100)) if tot_b else 0
+        disk = {
+            "size": f"{tot_b/1073741824:.1f}G",
+            "used": f"{used_b/1073741824:.1f}G",
+            "avail": f"{free_b/1073741824:.1f}G",
+            "percent": f"{pct}%",
+        }
+    except Exception:
+        pass
+    uptime = ""
+    try:
+        secs = int(float(open("/proc/uptime").read().split()[0]))
+        d, rem = divmod(secs, 86400)
+        h, rem = divmod(rem, 3600)
+        m = rem // 60
+        parts = []
+        if d:
+            parts.append(f"{d} day{'s' if d != 1 else ''}")
+        if h:
+            parts.append(f"{h} hour{'s' if h != 1 else ''}")
+        parts.append(f"{m} minute{'s' if m != 1 else ''}")
+        uptime = "up " + ", ".join(parts)
+    except Exception:
+        pass
+    load = []
+    try:
+        load = open("/proc/loadavg").read().split()[:3]
+    except Exception:
+        pass
+    cc = ""
+    try:
+        cc = open("/proc/sys/net/ipv4/tcp_congestion_control").read().strip()
+    except Exception:
+        pass
+
+    # Single batched shell call for vcgencmd + systemd + global IPv6
+    iface = _detect_lan_iface()
+    batch = sh(
+        f"vcgencmd measure_volts core 2>/dev/null; echo '---'; "
+        f"vcgencmd get_throttled 2>/dev/null; echo '---'; "
+        f"systemctl is-active zapret-gateway 2>/dev/null || echo inactive; echo '---'; "
+        f"ip -6 -o addr show dev {iface} scope global | awk '{{print $4}}' | head -n 1"
+    ).split("---")
+    volts = (batch[0].strip().replace("volt=", "") if len(batch) > 0 else "")
+    throttled = (batch[1].strip().replace("throttled=", "") if len(batch) > 1 else "")
+    zapret = (batch[2].strip() if len(batch) > 2 else "inactive") or "inactive"
+    ipv6 = (batch[3].strip() if len(batch) > 3 else "")
     return {
         "hostname": socket.gethostname(),
         "cpu_temp": temp,
@@ -765,8 +825,10 @@ def tool_get_system_telemetry():
 
 def tool_pihole_control(action="status", domain=""):
     if action == "status":
-        out = sh("pihole status 2>/dev/null")
-        unbound = sh("systemctl is-active unbound 2>/dev/null")
+        states = sh("systemctl is-active pihole-FTL unbound 2>/dev/null").splitlines()
+        ftl = states[0].strip() if len(states) > 0 and states[0].strip() else "inactive"
+        unbound = states[1].strip() if len(states) > 1 and states[1].strip() else "inactive"
+        out = "Pi-hole FTL is active" if ftl == "active" else f"Pi-hole FTL is {ftl}"
         summary = {"pihole_status": out, "unbound_dnssec_service": unbound}
         try:
             with urllib.request.urlopen(f"http://127.0.0.1:{PIHOLE_HTTP_PORT}/api/stats/summary", timeout=3) as r:

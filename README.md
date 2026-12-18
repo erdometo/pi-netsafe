@@ -116,13 +116,16 @@ xychart-beta
 | **Hardware Cost** | Free | $5–10/mo | $10–50 | **~$5 one-time (2015 Pi Zero)** |
 | **Replaces ISP Router?** | — | No | Often | **No — stock router untouched** |
 
-### VPN Exit Node on a 2015 Single-Core Pi Zero (RTL8153 USB 2.0)
-| Transport | Download | Upload | Idle Ping | Loaded Ping |
-| :--- | :---: | :---: | :---: | :---: |
-| **Tailscale (`wireguard-go` userspace)** | `4.4 Mbps` | `5.1 Mbps` | `9 ms` | `71 ms` |
-| **Kernel WireGuard (`wg0` / `wireguard.ko`)** | **`11.8 Mbps`** | **`6.9 Mbps`** | **`5 ms`** | **`11 ms`** |
-| **Raw Unencrypted TCP (`RTL8153`)** | **`74.9 Mbps`** *(100M cable)* | — | **`1.0 ms`** | **`0.0 ms` jitter** |
-| **Auto-DPI (`9.6 KB` C `splice(2)` Proxy)** | **`30.0 Mbps`** *(+25% vs Python)* | — | **`0.65 s`** Discord | Zero-copy kernel pipe |
+### Gigabit (`1000Mb/s` RTL8153) Throughput & VPN Exit Node on a 2015 Single-Core Pi Zero
+| Transport / Workload | Throughput | Latency / Notes |
+| :--- | :---: | :--- |
+| **Raw Unencrypted TCP (`PC → Pi` Upload)** | **`182.7 Mbps`** | `32 MB` in `1.47 s` over USB 2.0 `RTL8153` (`1000Mb/s`) |
+| **Raw Unencrypted TCP (`Pi → PC` Download)** | **`98.8 Mbps`** | `1.0 ms` LAN RTT, `0.0 ms` jitter |
+| **Auto-DPI (`9.6 KB` C `splice(2)` Proxy)** | **`69.1 Mbps`** *(single)* / **`68.6 Mbps`** *(4× parallel)* | **`138 Mbps` wire hairpin**, **`1.8 MB` RAM**, `258 ms` Discord TTFB |
+| **Pi-hole + Unbound DNS (Over LAN)** | **`913.2 QPS`** *(10-thread burst)* | **`1.00–1.56 ms`** cached/ad-blocked, `56 ms` cold DNSSEC |
+| **Kernel WireGuard (`wg0` / `wireguard.ko`)** | **`11.8 Mbps`** down / **`6.9 Mbps`** up | **`5 ms`** idle / **`11 ms`** loaded ping (`ChaCha20-Poly1305`) |
+| **Tailscale (`wireguard-go` userspace)** | `4.4 Mbps` down / `5.1 Mbps` up | `9 ms` idle / `71 ms` loaded ping |
+| **Thermals & Power Under Full Load** | **`39.0 °C` → `42.2 °C`** (`+3.2 °C`) | `throttled=0x0` at `1100 MHz` (`1.4000 V`), `125/475 MB` RAM |
 
 ### Resource Footprint on Pi Zero (`475 MB` RAM + `255 MB` ZRAM)
 | Service | RAM (RSS) | Purpose |
