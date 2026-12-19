@@ -119,9 +119,10 @@ xychart-beta
 ### Gigabit (`1000Mb/s` RTL8153) Throughput & VPN Exit Node on a 2015 Single-Core Pi Zero
 | Transport / Workload | Throughput | Latency / Notes |
 | :--- | :---: | :--- |
-| **Raw Unencrypted TCP (`PC → Pi` Upload)** | **`182.7 Mbps`** | `32 MB` in `1.47 s` over USB 2.0 `RTL8153` (`1000Mb/s`) |
-| **Raw Unencrypted TCP (`Pi → PC` Download)** | **`98.8 Mbps`** | `1.0 ms` LAN RTT, `0.0 ms` jitter |
-| **Auto-DPI (`9.6 KB` C `splice(2)` Proxy)** | **`69.1 Mbps`** *(single)* / **`68.6 Mbps`** *(4× parallel)* | **`138 Mbps` wire hairpin**, **`1.8 MB` RAM**, `258 ms` Discord TTFB |
+| **Raw Unencrypted TCP (`PC → Pi` Upload)** | **`262.2 Mbps`** | ~90% of real-world USB 2.0 ceiling (`rx=1024, rx-usecs=60000, budget=32, cubic`) |
+| **Raw Unencrypted TCP (`Pi → PC` Download)** | **`189.3 Mbps`** | `1.0 ms` LAN RTT, `0.0 ms` jitter |
+| **Simultaneous Bidirectional TCP (USB 2.0)** | **`252.3 Mbps`** aggregate | `163.1 Mbps` up + `126.5 Mbps` down at the exact same instant |
+| **Auto-DPI (`13.9 KB` C `splice(2)` `256 KB` pipe)** | **`88.3 Mbps`** *(single)* / **`68.6 Mbps`** *(4× parallel)* | **`176.6 Mbps` wire hairpin**, **`1.8 MB` RAM**, `258 ms` Discord TTFB |
 | **Pi-hole + Unbound DNS (Over LAN)** | **`913.2 QPS`** *(10-thread burst)* | **`1.00–1.56 ms`** cached/ad-blocked, `56 ms` cold DNSSEC |
 | **Kernel WireGuard (`wg0` / `wireguard.ko`)** | **`11.8 Mbps`** down / **`6.9 Mbps`** up | **`5 ms`** idle / **`11 ms`** loaded ping (`ChaCha20-Poly1305`) |
 | **Tailscale (`wireguard-go` userspace)** | `4.4 Mbps` down / `5.1 Mbps` up | `9 ms` idle / `71 ms` loaded ping |

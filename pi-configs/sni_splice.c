@@ -26,7 +26,7 @@
 #include <unistd.h>
 
 #define CONFIG_PATH   "/opt/auto-dpi/config.json"
-#define SPLICE_CHUNK  65536
+#define SPLICE_CHUNK  262144
 
 static int  g_pihole_http  = 8088;
 static int  g_pihole_https = 8443;
@@ -264,6 +264,8 @@ static void *handle_client(void *arg) {
     int p_c2u[2], p_u2c[2];
     if (pipe2(p_c2u, O_NONBLOCK) < 0) { close(ufd); close(cfd); return NULL; }
     if (pipe2(p_u2c, O_NONBLOCK) < 0) { close(p_c2u[0]); close(p_c2u[1]); close(ufd); close(cfd); return NULL; }
+    fcntl(p_c2u[0], F_SETPIPE_SZ, SPLICE_CHUNK);
+    fcntl(p_u2c[0], F_SETPIPE_SZ, SPLICE_CHUNK);
 
     int c_eof = 0, u_eof = 0;
     struct pollfd pfds[2];
