@@ -1,0 +1,12 @@
+[Unit]
+Description=Pi-NetSafe NIC Hardware & Ring Buffer Tuning (RTL8153 / Gigabit)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/nic-tune.sh
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

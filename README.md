@@ -12,7 +12,7 @@ Browse the web **safely, privately, and without DPI intervention** using a fast,
 
 > **Why Pi-NetSafe is different:**
 > Most DPI-bypass setups force you to install apps on every device, replace your ISP router with OpenWrt, or bottleneck your Gigabit line through a slow VPN or Pi gateway.
-> **Pi-NetSafe** turns any Raspberry Pi (even a **\$5, 5-watt 2015 MagPi #40 Pi Zero Rev 1.3** with `475 MB` RAM!) into a zero-bottleneck sidecar: your stock ISP router stays untouched, **99% of normal traffic stays 1-hop direct at full Gigabit speed**, and **only DPI-blocked domains are dynamically detected and handed over** to Zapret (`nfqws`) — all managed by **Sentinel v2.2** (`<20 MB` RAM AI chatbot, MCP Server, MQTT home automation engine, WoL manager & Cloudflare IPv6 DDNS).
+> **Pi-NetSafe** turns any Raspberry Pi (even a **\$5, 5-watt 2015 MagPi #40 Pi Zero Rev 1.3** with `475 MB` RAM!) into a zero-bottleneck sidecar: your stock ISP router stays untouched, **99% of normal traffic stays 1-hop direct at full Gigabit speed**, and **only DPI-blocked domains are dynamically detected and handed over** via a `13.9 KB` zero-copy C `splice(2)` proxy (`88.3 Mbps` / `176.6 Mbps` wire hairpin) to Zapret (`nfqws`) — all managed by **Sentinel v3.0** (`<20 MB` RAM AI chatbot, 16-tool MCP Server, WireGuard SVG QR manager, live DNS stream, MQTT home automation engine, WoL manager & Cloudflare IPv6 DDNS).
 
 ---
 
@@ -31,18 +31,20 @@ flowchart TB
     end
 
     subgraph PI["🍓 Raspberry Pi Zero Sidecar (5W / 475 MB RAM)"]
-        PIHOLE["Pi-hole v6 + Unbound DNSSEC<br/>Zero-Wait IPv6 Cache (0–2 ms)"]
+        PIHOLE["Pi-hole v6 + Unbound DNSSEC<br/>Zero-Wait IPv6 Cache (1.2 ms / 913 QPS)"]
         AUTODPI["Dynamic Auto-DPI (:5336)<br/>Raw TLS vs Zapret Probe"]
+        SPLICE["sni_splice (:80/:443)<br/>13.9 KB Zero-Copy C splice(2) Proxy"]
         ZAPRET["Zapret nfqws<br/>DPI Desync Engine"]
-        SENTINEL["Sentinel v2.1 (:8080)<br/>Gemini AI • WoL • Metrics • DDNS"]
-        REMOTE["Tailscale Exit Node<br/>+ Cloudflare Tunnel"]
+        SENTINEL["Sentinel v3.0 (:8080)<br/>Gemini AI • 16 MCP Tools • WireGuard QR • MQTT"]
+        REMOTE["Kernel WireGuard (wg0) + Tailscale<br/>+ Cloudflare Tunnel"]
     end
 
     PC -- "Normal + Exempt Traffic (1 Gbps)" --> GW
     PHONES -- "Normal Traffic (Full Speed)" --> GW
     PHONES -- "DNS (:53 -> :5336)" --> AUTODPI
     AUTODPI -- "1. Ad-block check" --> PIHOLE
-    AUTODPI -- "2. Confirmed DPI-blocked ONLY" --> ZAPRET
+    AUTODPI -- "2. Confirmed DPI-blocked ONLY" --> SPLICE
+    SPLICE -- "Zero-copy kernel pipe (CT --notrack LAN)" --> ZAPRET
     ZAPRET --> GW
     PIHOLE -- "DNSSEC Root Lookup (IPv6 + IPv4)" --> GW
     REMOTE -. "Encrypted Remote Access" .-> SENTINEL
@@ -117,25 +119,28 @@ xychart-beta
 | **Replaces ISP Router?** | — | No | Often | **No — stock router untouched** |
 
 ### Gigabit (`1000Mb/s` RTL8153) Throughput & VPN Exit Node on a 2015 Single-Core Pi Zero
+
+> Full 30+ experiment methodology, winning parameters, and reverted dead ends are documented in **[`docs/NETWORK_TUNING.md`](docs/NETWORK_TUNING.md)**.
+
 | Transport / Workload | Throughput | Latency / Notes |
 | :--- | :---: | :--- |
-| **Raw Unencrypted TCP (`PC → Pi` Upload)** | **`262.2 Mbps`** | ~90% of real-world USB 2.0 ceiling (`rx=1024, rx-usecs=60000, budget=32, cubic`) |
-| **Raw Unencrypted TCP (`Pi → PC` Download)** | **`189.3 Mbps`** | `1.0 ms` LAN RTT, `0.0 ms` jitter |
-| **Simultaneous Bidirectional TCP (USB 2.0)** | **`252.3 Mbps`** aggregate | `163.1 Mbps` up + `126.5 Mbps` down at the exact same instant |
+| **Raw Unencrypted TCP (`PC → Pi` Upload)** | **`271.5–274.2 Mbps`** | ~92% of real-world USB 2.0 ceiling (`CT --notrack`, `min_free_kbytes=16384`, `rx=1024`, `rx-usecs=60000`) |
+| **Raw Unencrypted TCP (`Pi → PC` Download)** | **`185.1–189.3 Mbps`** | `1.0 ms` LAN RTT, `0.0 ms` jitter (`cubic`, `netdev_budget=32`, `tcp_autocorking=0`) |
+| **Simultaneous Bidirectional TCP (USB 2.0)** | **`288.7 Mbps`** aggregate | ~95% of physical half-duplex USB 2.0 ceiling (`+38.4 Mbps` via `CT --notrack` + DMA tuning) |
 | **Auto-DPI (`13.9 KB` C `splice(2)` `256 KB` pipe)** | **`88.3 Mbps`** *(single)* / **`68.6 Mbps`** *(4× parallel)* | **`176.6 Mbps` wire hairpin**, **`1.8 MB` RAM**, `258 ms` Discord TTFB |
-| **Pi-hole + Unbound DNS (Over LAN)** | **`913.2 QPS`** *(10-thread burst)* | **`1.00–1.56 ms`** cached/ad-blocked, `56 ms` cold DNSSEC |
-| **Kernel WireGuard (`wg0` / `wireguard.ko`)** | **`11.8 Mbps`** down / **`6.9 Mbps`** up | **`5 ms`** idle / **`11 ms`** loaded ping (`ChaCha20-Poly1305`) |
+| **Pi-hole + Unbound DNS (Over LAN)** | **`913.2 QPS`** *(10-thread burst)* | **`1.00–1.19 ms`** cached/ad-blocked, `56 ms` cold DNSSEC |
+| **Kernel WireGuard (`wg0` / `wireguard.ko`)** | **`11.8 Mbps`** down / **`6.9 Mbps`** up | **`5 ms`** idle / **`11 ms`** loaded ping (`ChaCha20-Poly1305`, 3.1× faster than AES-GCM on ARMv6) |
 | **Tailscale (`wireguard-go` userspace)** | `4.4 Mbps` down / `5.1 Mbps` up | `9 ms` idle / `71 ms` loaded ping |
-| **Thermals & Power Under Full Load** | **`39.0 °C` → `42.2 °C`** (`+3.2 °C`) | `throttled=0x0` at `1100 MHz` (`1.4000 V`), `125/475 MB` RAM |
+| **Thermals & Power Under Full Load** | **`39.0 °C` → `42.2 °C`** (`+3.2 °C`) | `throttled=0x0` at `1100 MHz` (`1.4000 V`), `125/475 MB` RAM (`0 MB` swap) |
 
 ### Resource Footprint on Pi Zero (`475 MB` RAM + `255 MB` ZRAM)
 | Service | RAM (RSS) | Purpose |
 | :--- | :---: | :--- |
-| **Sentinel v2.1 (`pi-agent`)** | `~18 MB` | Web UI, Gemini AI, WoL, Metrics, DDNS, MQTT, MCP |
+| **Sentinel v3.0 (`pi-agent`)** | `~19.8 MB` | Web UI, Gemini AI, 16 MCP Tools, WireGuard QR, Live DNS, WoL, DDNS, MQTT |
 | **Pi-hole v6 + Unbound** | `~65 MB` | Ad-blocking (1M+ domains), DHCP, Recursive DNSSEC |
-| **Auto-DPI + Zapret** | `~14 MB` | Dynamic DPI detection & transparent SNI handover |
-| **Tailscale + Cloudflared** | `~60 MB` | Subnet Router, Exit Node, Zero Trust HTTPS Tunnel |
-| **Total Used** | **`~155 MB`** | **~32% of 475 MB RAM** (`~40°C` idle) |
+| **Auto-DPI + `sni_splice` + Zapret** | `~14 MB` | Dynamic DPI detection (`auto_dpi.py`) + `1.8 MB` C `splice(2)` proxy + `nfqws` |
+| **Tailscale + Cloudflared + WireGuard** | `~55 MB` | Kernel VPN (`wg0`), Subnet Router, Exit Node, Zero Trust HTTPS Tunnel |
+| **Total Used** | **`~125–155 MB`** | **~26–32% of 475 MB RAM** (`0 MB` swap, `39–42 °C`) |
 
 ---
 
@@ -211,9 +216,9 @@ Every network parameter is auto-detected during install and stored cleanly in **
 | Layer | Technologies Used |
 | :--- | :--- |
 | **DNS & Privacy** | **Pi-hole v6** (1M+ blocklists + DHCPv4), **Unbound** (Recursive DNSSEC + Zero-Wait IPv6 `serve-expired`) |
-| **Anti-DPI Engine** | **Zapret (`nfqws`)**, **Dynamic Auto-DPI** (async Python DNS shim + transparent SNI proxy + `SO_MARK` TLS probe) |
-| **VPN & Remote Access** | **WireGuard** (`wireguard-tools` + `qrencode`), **Tailscale** (Subnet Router + Exit Node + MagicDNS), **Cloudflare Zero Trust Tunnel (`cloudflared`)** |
-| **Control Plane & AI** | **Sentinel v2.1** (Zero-dependency Python 3 + SQLite + Inline SVG), **Google Gemini API** (Function Calling), **MCP (JSON-RPC 2.0)** |
+| **Anti-DPI Engine** | **Zapret (`nfqws`)**, **Dynamic Auto-DPI** (async Python DNS shim + `13.9 KB` C `splice(2)` SNI proxy + `SO_MARK` TLS probe + `CT --notrack`) |
+| **VPN & Remote Access** | **Kernel WireGuard (`wg0`)** (`wireguard-tools` + inline SVG `qrencode`), **Tailscale** (Subnet Router + Exit Node + MagicDNS), **Cloudflare Zero Trust Tunnel (`cloudflared`)** |
+| **Control Plane & AI** | **Sentinel v3.0** (Zero-dependency Python 3 + SQLite + Inline SVG), **Google Gemini / OpenAI / Ollama** (Function Calling), **MCP (JSON-RPC 2.0, 16 tools)** |
 | **Automation & OS** | **Mosquitto MQTT 3.1.1**, **Wake-on-LAN (Magic Packet)**, **Cloudflare IPv6 DDNS**, **DietPi / Debian Bookworm + ZRAM** |
 
 ---
@@ -241,9 +246,9 @@ sudo bash scripts/install.sh      # Interactive setup (or --all for full unatten
 ```
 
 The interactive installer lets you choose which modules to install:
-1. **Unbound Zero-Wait IPv6 DNSSEC** + Pi-hole v6 `Restart=always` hardening
-2. **Dynamic Auto-DPI + Zapret Gateway** + `AUTODPI_DNS` firewall
-3. **Pi-Zero Sentinel v2.1** (Dashboard, AI Chatbot, WoL, Metrics, DDNS, MQTT)
+1. **Unbound Zero-Wait IPv6 DNSSEC** + WireGuard tools + Pi-hole v6 `Restart=always` hardening
+2. **Dynamic Auto-DPI + `sni_splice` + Zapret Gateway** + `AUTODPI_DNS` / `CT --notrack` firewall + `nic-tune` & `sysctl` optimization
+3. **Pi-NetSafe Sentinel v3.0** (Dashboard, AI Chatbot, 16 MCP Tools, WireGuard QR, Live DNS, WoL, DDNS, MQTT)
 4. **Tailscale** (Subnet Router + Exit Node) & **Cloudflare Tunnel** (`cloudflared`)
 
 > For non-interactive full installation: `sudo bash scripts/install.sh --all`
@@ -254,8 +259,8 @@ The interactive installer lets you choose which modules to install:
 
 | Component | Recommended | Avoid |
 | :--- | :--- | :--- |
-| **SBC** | Raspberry Pi Zero / Zero 2 W / Pi 4 | — |
-| **USB Ethernet** | **Realtek RTL8153** (`USB 2.0/3.0`, `~140–200 Mbps` on Pi Zero) | CoreChip `SR9700` / `DM9601` (stuck at `12 Mbps` USB 1.1 & drops IPv6 multicast!) |
+| **SBC** | Raspberry Pi Zero / Zero 2 W / Pi 4 / Pi 5 | — |
+| **USB Ethernet** | **Realtek RTL8153** (`USB 2.0/3.0`, **`274–289 Mbps`** tuned on Pi Zero!) | CoreChip `SR9700` / `DM9601` (stuck at `12 Mbps` USB 1.1 & drops IPv6 multicast!) |
 | **Power** | Stable `5V / 2A+` supply | Underpowered USB ports |
 
 ---
@@ -268,24 +273,27 @@ The interactive installer lets you choose which modules to install:
 ├── CONTRIBUTING.md               # Contribution & PR guidelines
 ├── SECURITY.md                   # Security hardening & disclosure policy
 ├── scripts/
-│   ├── build-deps.sh             # Architecture-aware builder (zapret, Tailscale, cloudflared)
-│   └── install.sh                # Modular automated installer for any Raspberry Pi
-├── .github/workflows/ci.yml      # Automated CI (Python, gcc -Werror, bash -n, secret scan)
+│   ├── build-deps.sh             # Architecture-aware builder (zapret, sni_splice, Tailscale, cloudflared)
+│   └── install.sh                # Modular automated installer (Pi-NetSafe v3.0)
+├── .github/workflows/ci.yml      # Automated CI (Python, gcc -Werror, bash/sh -n, JSON, secret scan)
 ├── pi-configs/
 │   ├── pi-netsafe.conf.example   # Central configuration template (/etc/pi-netsafe.conf)
-│   ├── agent_server.py           # Sentinel v2.3 (AI, MCP, MQTT, Watchdog, WoL, DDNS)
-│   ├── auto_dpi.py               # Dynamic Auto-DPI DNS shim (auto DNS-only with sni_splice)
-│   ├── sni_splice.c              # 9.6 KB zero-copy Linux splice(2) SNI & HTTP proxy
+│   ├── agent_server.py           # Sentinel v3.0 (AI, 16 MCP tools, WireGuard QR, Live DNS, MQTT, WoL)
+│   ├── auto_dpi.py               # Dynamic Auto-DPI DNS shim (auto DNS-only when sni_splice is active)
+│   ├── sni_splice.c              # 13.9 KB zero-copy Linux splice(2) SNI/HTTP proxy (256 KB kernel pipe)
 │   ├── sni-splice.service        # Systemd unit for sni_splice
 │   ├── auto_dpi_config.json      # Auto-DPI config (auto IP detection + optional VPS proxy)
+│   ├── 99-pi-2026.conf           # Empirically tuned sysctl profile (budget=32, cubic, min_free_kbytes=16384)
+│   ├── nic-tune.sh               # RTL8153 hardware tuning (rx=1024, rx-usecs=60000, txqueuelen=2000, eee off)
+│   ├── nic-tune.service          # Systemd oneshot unit for nic-tune.sh
 │   ├── unbound-pi.conf           # Zero-Wait IPv6 Recursive DNSSEC config
-│   ├── pihole-dns-fw.sh          # IPv4/IPv6 DNS firewall + AUTODPI_DNS split
-│   ├── zapret_gateway.sh         # Configurable Zapret nfqws DPI desync wrapper
-│   ├── zapret-gateway.service    # Systemd unit for Zapret gateway
+│   ├── pihole-dns-fw.sh          # IPv4/IPv6 DNS firewall + AUTODPI_DNS split + LAN CT --notrack bypass
+│   ├── zapret_gateway.sh         # Configurable Zapret nfqws DPI desync wrapper (--hostlist-auto)
 │   ├── 50-rtl8153-power.rules    # Disable USB autosuspend on RTL8153 & Genesys hub
 │   ├── cpu-performance.service   # Lock CPU governor to performance
 │   └── *.service                 # Hardened systemd unit files
 └── docs/
+    ├── NETWORK_TUNING.md         # 30+ empirical A/B benchmarks (what worked & what didn't on ARMv6)
     ├── ARCHITECTURE_AND_HISTORY.md
     ├── OPERATIONS_RUNBOOK.md
     └── PHASE_4_5_ROADMAP.md

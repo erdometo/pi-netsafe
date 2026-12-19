@@ -51,3 +51,15 @@ fi
 
 iptables -t nat -A AUTODPI_DNS -i "$LAN_IFACE" -s "$LAN_SUBNET" -p udp -j REDIRECT --to-ports 5336
 iptables -t nat -A AUTODPI_DNS -i tailscale0 -s 100.64.0.0/10 -p udp -j REDIRECT --to-ports 5336
+
+# 3. Bypass conntrack (CT --notrack) for direct LAN <-> Pi TCP traffic (boosts sni_splice & LAN speed)
+# Leaves outbound WAN traffic tracked so Zapret's connbytes (1:6) rule continues working identically.
+if [ -z "$LAN_IP" ] || [ "$LAN_IP" = "auto" ]; then
+  LAN_IP="$(ip -4 -o addr show dev "$LAN_IFACE" scope global | awk '{split($4,a,"/"); print a[1]; exit}')"
+fi
+if [ -n "$LAN_IP" ]; then
+  iptables -t raw -C PREROUTING -i "$LAN_IFACE" -s "$LAN_SUBNET" -d "$LAN_IP" -p tcp ! --dport 53 -j CT --notrack 2>/dev/null || \
+    iptables -t raw -A PREROUTING -i "$LAN_IFACE" -s "$LAN_SUBNET" -d "$LAN_IP" -p tcp ! --dport 53 -j CT --notrack
+  iptables -t raw -C OUTPUT -o "$LAN_IFACE" -s "$LAN_IP" -d "$LAN_SUBNET" -p tcp ! --sport 53 -j CT --notrack 2>/dev/null || \
+    iptables -t raw -A OUTPUT -o "$LAN_IFACE" -s "$LAN_IP" -d "$LAN_SUBNET" -p tcp ! --sport 53 -j CT --notrack
+fi

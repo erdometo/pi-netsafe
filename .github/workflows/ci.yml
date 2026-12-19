@@ -23,6 +23,7 @@ jobs:
           bash -n scripts/install.sh
           bash -n scripts/build-deps.sh
           sh -n pi-configs/pihole-dns-fw.sh
+          sh -n pi-configs/nic-tune.sh
           sh -n pi-configs/zapret_gateway.sh
 
       - name: Validate JSON configs

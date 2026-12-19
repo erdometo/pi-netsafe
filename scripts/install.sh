@@ -25,7 +25,7 @@ LAN_BROADCAST="$(ip -4 -o addr show dev "$LAN_IFACE" | awk '{for(i=1;i<=NF;i++) 
 [[ -z "$LAN_BROADCAST" ]] && LAN_BROADCAST="255.255.255.255"
 
 echo "=========================================================="
-echo "  Pi-NetSafe v2.2 — Turnkey Automated Installer"
+echo "  Pi-NetSafe v3.0 — Turnkey Automated Installer"
 echo "  Arch: ${ARCH} | Iface: ${LAN_IFACE} | IP: ${LAN_IP:-unknown}"
 echo "  Subnet: ${LAN_SUBNET} | Broadcast: ${LAN_BROADCAST}"
 echo "=========================================================="
@@ -77,7 +77,7 @@ touch /etc/pi-netsafe-exempt.list
 if ask_yes_no "Install/configure Unbound Zero-Wait IPv6 DNSSEC, WireGuard tools & Pi-hole hardening?"; then
   echo "[1/4] Configuring Unbound Zero-Wait IPv6 DNSSEC & WireGuard tools..."
   apt-get update -qq
-  apt-get install -y -qq unbound dnsutils curl iptables wireguard-tools qrencode
+  apt-get install -y -qq unbound dnsutils curl iptables ethtool wireguard-tools qrencode
   install -m 0644 "${CFG_DIR}/unbound-pi.conf" /etc/unbound/unbound.conf.d/pi.conf
   unbound-checkconf
   systemctl enable --now unbound
@@ -110,6 +110,8 @@ if ask_yes_no "Install Zapret Gateway, Dynamic Auto-DPI & AUTODPI_DNS firewall?"
   install -m 0644 "${CFG_DIR}/sni-splice.service" /etc/systemd/system/sni-splice.service
   install -m 0755 "${CFG_DIR}/pihole-dns-fw.sh" /usr/local/sbin/pihole-dns-fw.sh
   install -m 0644 "${CFG_DIR}/pihole-dns-fw.service" /etc/systemd/system/pihole-dns-fw.service
+  install -m 0755 "${CFG_DIR}/nic-tune.sh" /usr/local/sbin/nic-tune.sh
+  install -m 0644 "${CFG_DIR}/nic-tune.service" /etc/systemd/system/nic-tune.service
   install -m 0644 "${CFG_DIR}/99-pi-2026.conf" /etc/sysctl.d/99-pi-2026.conf
   install -m 0644 "${CFG_DIR}/50-rtl8153-power.rules" /etc/udev/rules.d/50-rtl8153-power.rules
   install -m 0644 "${CFG_DIR}/cpu-performance.service" /etc/systemd/system/cpu-performance.service
@@ -122,7 +124,7 @@ if ask_yes_no "Install Zapret Gateway, Dynamic Auto-DPI & AUTODPI_DNS firewall?"
   sysctl --system >/dev/null 2>&1 || true
 
   systemctl daemon-reload
-  systemctl enable --now pihole-dns-fw cpu-performance
+  systemctl enable --now pihole-dns-fw cpu-performance nic-tune
   if command -v nfqws >/dev/null 2>&1 || [[ -x /opt/zapret/nfqws ]]; then
     systemctl enable --now zapret-gateway
   else
@@ -136,10 +138,10 @@ if ask_yes_no "Install Zapret Gateway, Dynamic Auto-DPI & AUTODPI_DNS firewall?"
 fi
 
 # ------------------------------------------------------------------
-# Module 3: Pi-NetSafe Sentinel v2.2 (AI Dashboard, MCP, MQTT, WoL, DDNS)
+# Module 3: Pi-NetSafe Sentinel v3.0 (AI Dashboard, MCP, MQTT, WoL, DDNS)
 # ------------------------------------------------------------------
-if ask_yes_no "Install Pi-NetSafe Sentinel v2.2 Dashboard + Mosquitto MQTT + MCP Server?"; then
-  echo "[3/4] Installing Pi-NetSafe Sentinel v2.2..."
+if ask_yes_no "Install Pi-NetSafe Sentinel v3.0 Dashboard + Mosquitto MQTT + MCP Server?"; then
+  echo "[3/4] Installing Pi-NetSafe Sentinel v3.0..."
   apt-get install -y -qq python3 mosquitto
   systemctl enable --now mosquitto
 
@@ -148,7 +150,7 @@ if ask_yes_no "Install Pi-NetSafe Sentinel v2.2 Dashboard + Mosquitto MQTT + MCP
 
   cat <<'EOF' > /etc/systemd/system/pi-agent.service
 [Unit]
-Description=Pi-NetSafe Sentinel v2.2 AI Agent, MCP Server, LAN/WoL & MQTT Dashboard
+Description=Pi-NetSafe Sentinel v3.0 AI Agent, MCP Server, LAN/WoL, WireGuard & MQTT Dashboard
 After=network-online.target mosquitto.service
 Wants=network-online.target
 
@@ -165,7 +167,7 @@ EOF
 
   systemctl daemon-reload
   systemctl enable --now pi-agent
-  echo "  -> Sentinel v2.2 listening on http://${LAN_IP:-127.0.0.1}:${SENTINEL_PORT:-8080}"
+  echo "  -> Sentinel v3.0 listening on http://${LAN_IP:-127.0.0.1}:${SENTINEL_PORT:-8080}"
 fi
 
 # ------------------------------------------------------------------

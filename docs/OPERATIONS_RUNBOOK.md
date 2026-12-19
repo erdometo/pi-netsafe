@@ -10,13 +10,16 @@ Quick reference for ports, services, common checks, troubleshooting, and future 
 |---|---|---|
 | `pihole-FTL.service` | `0.0.0.0:53` (DNS), `0.0.0.0:67` (DHCP), `127.0.0.1:8088` / `:8443` (Web) | DNS sinkhole + LAN DHCP server (`/etc/pihole/pihole.toml`, `/etc/systemd/system/pihole-FTL.service.d/99-always-restart.conf`) |
 | `unbound.service` | `127.0.0.1:5335` | Recursive DNSSEC resolver (`/etc/unbound/unbound.conf.d/pi.conf`) |
-| `auto-dpi.service` | `0.0.0.0:5336` (DNS shim), `0.0.0.0:80` & `:443` (SNI/HTTP Proxy) | Dynamic DPI block detector + transparent SNI proxy (`/opt/auto-dpi/auto_dpi.py`, `config.json`, `blocked_domains.json`) |
-| `zapret-gateway.service` | `NFQUEUE 200` (`mangle POSTROUTING` TCP `80,443` pkts `1..6`) | `nfqws` `multidisorder` TLS SNI desync (`/opt/zapret/gateway.sh`) |
-| `pihole-dns-fw.service` | `iptables` `PIHOLE_DNS`, `PIHOLE_DNS6`, `nat AUTODPI_DNS` | Restricts `:53`/`:5336` to LAN/VPN and exempts `192.168.1.6` from Auto-DPI (`/usr/local/sbin/pihole-dns-fw.sh`) |
+| `auto-dpi.service` | `0.0.0.0:5336` (DNS shim) | Dynamic DPI block detector (`/opt/auto-dpi/auto_dpi.py`, `config.json`, `blocked_domains.json`) — runs DNS-only when `sni-splice` is present |
+| `sni-splice.service` | `0.0.0.0:80` & `:443` (SNI/HTTP Proxy) | `13.9 KB` zero-copy C `splice(2)` proxy (`256 KB` kernel pipe, `1.8 MB` RAM) (`/opt/auto-dpi/sni_splice`) |
+| `zapret-gateway.service` | `NFQUEUE 200` (`mangle POSTROUTING` TCP `80,443` pkts `1..6`) | `nfqws` `multidisorder` TLS SNI desync + `--hostlist-auto` (`/opt/zapret/gateway.sh`) |
+| `pihole-dns-fw.service` | `iptables` `PIHOLE_DNS`, `PIHOLE_DNS6`, `nat AUTODPI_DNS`, `raw CT --notrack` | Restricts `:53`/`:5336` to LAN/VPN, manages per-device Auto-DPI exemptions, and bypasses conntrack on LAN↔Pi TCP (`/usr/local/sbin/pihole-dns-fw.sh`) |
+| `wg-quick@wg0.service` | `UDP :51820`, `wg0` (`10.66.66.1/24`, `fd42:42:42::1/64`) | Kernel WireGuard VPN server (`11.8 Mbps` down / `6.9 Mbps` up, `5 ms` ping) (`/etc/wireguard/wg0.conf`) |
 | `tailscaled.service` | `UDP :41641`, `tailscale0` (`100.64.0.10`) | Mesh VPN + Subnet Router (`192.168.1.0/24`) (`/etc/systemd/system/tailscaled.service`) |
 | `cloudflared.service` | Outbound `QUIC/TCP :7844`, `127.0.0.1:20241` (metrics) | Cloudflare Tunnel `pizero` -> `sentinel.example.com` (`/etc/systemd/system/cloudflared.service`, `/etc/cloudflared/token`) |
-| `pi-agent.service` | `0.0.0.0:8080` | Sentinel AI Dashboard + MQTT Automation + Wake-on-LAN (`/opt/pi-agent/agent_server.py`, `pi_agent.db`) |
+| `pi-agent.service` | `0.0.0.0:8080` | Sentinel v3.0 AI Dashboard + 16-tool MCP Server + WireGuard QR + Live DNS + MQTT Automation + WoL (`/opt/pi-agent/agent_server.py`, `pi_agent.db`) |
 | `mosquitto.service` | `127.0.0.1:1883` | Local MQTT broker for WoL (`home/pc/wake`) and heartbeat rules |
+| `nic-tune.service` / `cpu-performance.service` | Oneshot at boot | Locks CPU governor (`performance`) and applies tuned `RTL8153` ring/coalescing settings (`/usr/local/sbin/nic-tune.sh`) |
 
 ---
 
@@ -25,8 +28,8 @@ Quick reference for ports, services, common checks, troubleshooting, and future 
 Run via SSH on `192.168.1.9`:
 
 ```bash
-# Check all core services at once
-systemctl is-active pihole-FTL unbound auto-dpi zapret-gateway pihole-dns-fw tailscaled cloudflared pi-agent mosquitto
+# Check all 11 core services at once
+systemctl is-active pihole-FTL unbound auto-dpi sni-splice zapret-gateway pihole-dns-fw tailscaled cloudflared pi-agent mosquitto wg-quick@wg0
 
 # Check RAM, ZRAM, CPU temp, and throttling (must be 0x0)
 free -m && vcgencmd measure_temp && vcgencmd get_throttled
@@ -61,9 +64,10 @@ cat /etc/pihole/dhcp.leases
 
 ---
 
-## 4. Checklist When Upgrading USB Ethernet to `RTL8153` Gigabit (e.g., TP-Link UE300)
+## 4. `RTL8153` Gigabit Adapter Tuning & Verification
 
-When replacing the `12 Mbps` `CoreChip SR9700` dongle with a `Realtek RTL8153` USB 3.0 Gigabit dongle (+ Micro-USB OTG adapter):
-1. Plug in the new adapter and check `lsusb` + `cat /sys/bus/usb/devices/1-1/speed` (verify **`480`** instead of `12`).
-2. Check the new `eth0` MAC address (`ip link show eth0`) and update the `pizero` MAC line in `/etc/pihole/pihole.toml` (`[dhcp] hosts`).
-3. Edit `/etc/sysctl.d/99-pi-2026.conf`: comment out `net.ipv4.tcp_rmem = 4096 12288 16384` (replace with `4096 131072 4194304`) and run `sysctl --system` to unlock **`~140–200 Mbps`** throughput!
+When deploying or upgrading to a `Realtek RTL8153` USB Gigabit adapter (replacing a legacy `12 Mbps` `SR9700`):
+1. Verify **`480M`** USB High-Speed and **`1000Mb/s`** Ethernet link (`lsusb -t` and `ethtool eth0 | grep Speed`).
+2. Confirm no leftover forced-`100M` unit exists (`/etc/systemd/system/ethtool_force_speed.service` must be removed if present).
+3. Update the Pi's MAC address in `/etc/pihole/pihole.toml` (`[dhcp] hosts`) and update your router's DHCPv6 DNS + IPv6 UDP `41641`/`51820` rules to the new link-local/global IPv6 addresses.
+4. Ensure `nic-tune.service` (`rx=1024`, `rx-usecs=60000`, `txqueuelen=2000`, `eee off`), `99-pi-2026.conf` (`netdev_budget=32`, `cubic`, `tcp_autocorking=0`, `vm.min_free_kbytes=16384`), and `pihole-dns-fw.sh` (`CT --notrack`) are active — see [NETWORK_TUNING.md](NETWORK_TUNING.md) for the full `274–289 Mbps` tuning breakdown.
